@@ -1115,7 +1115,8 @@
       (guess.scores.en ?? 0) - (guess.scores.tr ?? 0) >= 1.5;
 
     const COLLOQUIAL_TR_KEYS = new Set([
-      "bikac", "bisi", "bisey", "birsey", "bisiler", "biseyler", "birseyler",
+      "bikac", "bisi", "bise", "bisey", "birsey", "bisiler", "biseyler", "birseyler",
+      "biyer", "biyerde", "biyere", "biyerden",
       "hersey", "hicbi", "hicbisi", "hicbirsey", "bitakim", "heralde", "galba",
       "yalnis", "yanliz", "noldu", "nolur", "noluyo", "noluyor", "napiyon", "napiyosun", "napiyom",
       "fln", "tmm", "slm", "mrb", "nbr", "tsk", "cnm", "krds", "byk", "kck",

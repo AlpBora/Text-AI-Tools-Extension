@@ -510,10 +510,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var selectionIconMonitor: Any?
     private var selectionIconPanel: NSPanel?
     private var selectionIconHideWork: DispatchWorkItem?
+    private var uncertainPanel: NSPanel?
+    private var uncertainHideWork: DispatchWorkItem?
+    private var manualAXEnabledPids = Set<pid_t>()
     private var mouseDownPoint: NSPoint = .zero
     private var selectionIconEnabled: Bool = {
         if UserDefaults.standard.object(forKey: "selectionIconEnabled") == nil { return true }
         return UserDefaults.standard.bool(forKey: "selectionIconEnabled")
+    }()
+    private var uncertainSuggestionsEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "uncertainSuggestionsEnabled") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "uncertainSuggestionsEnabled")
     }()
 
     private struct HotkeyConfig {
@@ -578,6 +585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if event.type == .leftMouseDown { self.mouseDownPoint = NSEvent.mouseLocation }
             DispatchQueue.main.async {
                 self.hideSelectionIcon()
+                self.hideUncertainPanel()
                 if let panel = self.actionPanel, panel.isVisible {
                     panel.close()
                     self.actionPanel = nil
@@ -691,6 +699,141 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         selectionIconPanel = nil
     }
 
+    // MARK: - Uncertain Word Suggestions Popover
+
+    private func showUncertainPanel(
+        originalWord: String,
+        boundaryChar: String,
+        candidates: [String],
+        targetApp: NSRunningApplication?,
+        appName: String,
+        anchorRect: NSRect?
+    ) {
+        hideUncertainPanel()
+        guard !candidates.isEmpty else { return }
+        let items = Array(candidates.prefix(3))
+        let width: CGFloat = 158
+        let headerH: CGFloat = 22
+        let rowH: CGFloat = 22
+        let gap: CGFloat = 3
+        let footerH: CGFloat = 20
+        let height = headerH + CGFloat(items.count) * (rowH + gap) + footerH + 8
+
+        var origin: NSPoint
+        if let r = anchorRect {
+            origin = NSPoint(x: r.maxX + 4, y: r.minY - height - 4)
+        } else {
+            let mouse = NSEvent.mouseLocation
+            origin = NSPoint(x: mouse.x + 12, y: mouse.y - height - 10)
+        }
+        let refPoint = anchorRect?.origin ?? NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(refPoint) }) ?? NSScreen.main
+        if let vf = screen?.visibleFrame {
+            origin.x = max(vf.minX + 6, min(vf.maxX - width - 6, origin.x))
+            if origin.y < vf.minY + 6, let r = anchorRect {
+                origin.y = r.maxY + 4
+            }
+            origin.y = max(vf.minY + 6, min(vf.maxY - height - 6, origin.y))
+        }
+
+        // Non-activating panel so typing/popovers in the frontmost app are never disturbed.
+        let panel = SelectionIconPanel(
+            contentRect: NSRect(x: origin.x, y: origin.y, width: width, height: height),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isReleasedWhenClosed = false
+
+        let glass = LiquidGlassContainer(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        glass.autoresizingMask = [.width, .height]
+
+        let titleLbl = NSTextField(labelWithString: "“\(originalWord)” ?")
+        titleLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        titleLbl.textColor = NSColor.white.withAlphaComponent(0.85)
+        titleLbl.lineBreakMode = .byTruncatingTail
+        titleLbl.frame = NSRect(x: 8, y: height - 18, width: width - 30, height: 14)
+        glass.addSubview(titleLbl)
+
+        let closeBtn = NSButton(title: "×", target: nil, action: nil)
+        closeBtn.isBordered = false
+        closeBtn.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.72)
+        closeBtn.frame = NSRect(x: width - 22, y: height - 20, width: 16, height: 16)
+        closeBtn.target = ActionTarget.shared
+        closeBtn.action = #selector(ActionTarget.handleClick(_:))
+        ActionTarget.shared.register(button: closeBtn) { [weak self] in
+            self?.hideUncertainPanel()
+        }
+        glass.addSubview(closeBtn)
+
+        var curY = height - headerH - rowH
+        for (idx, cand) in items.enumerated() {
+            let btn = GlassActionButton(frame: NSRect(x: 6, y: curY, width: width - 12, height: rowH))
+            btn.title = "  \(cand)"
+            btn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            btn.isPrimaryGlass = (idx == 0)
+            btn.target = ActionTarget.shared
+            btn.action = #selector(ActionTarget.handleClick(_:))
+            ActionTarget.shared.register(button: btn) { [weak self] in
+                guard let self = self else { return }
+                self.hideUncertainPanel()
+                if let app = targetApp, NSWorkspace.shared.frontmostApplication?.bundleIdentifier != app.bundleIdentifier {
+                    app.activate(options: [.activateIgnoringOtherApps])
+                }
+                self.replaceWordSmart(
+                    original: originalWord + boundaryChar,
+                    with: cand + boundaryChar,
+                    allowOptionWordDelete: false
+                )
+                self.worker.sendAsync([
+                    "type": "recordAccept",
+                    "originalWord": originalWord,
+                    "chosenWord": cand,
+                    "appName": appName
+                ]) { _ in }
+            }
+            glass.addSubview(btn)
+            curY -= (rowH + gap)
+        }
+
+        let ignoreBtn = GlassActionButton(frame: NSRect(x: 6, y: 6, width: width - 12, height: footerH))
+        ignoreBtn.title = "  " + AppL10n.s("Ignore", "Yoksay")
+        ignoreBtn.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        ignoreBtn.target = ActionTarget.shared
+        ignoreBtn.action = #selector(ActionTarget.handleClick(_:))
+        ActionTarget.shared.register(button: ignoreBtn) { [weak self] in
+            guard let self = self else { return }
+            self.hideUncertainPanel()
+            self.worker.sendAsync([
+                "type": "recordUndo",
+                "originalWord": originalWord,
+                "correctedWord": ""
+            ]) { _ in }
+        }
+        glass.addSubview(ignoreBtn)
+
+        panel.contentView = glass
+        panel.orderFrontRegardless()
+        uncertainPanel = panel
+
+        let work = DispatchWorkItem { [weak self] in self?.hideUncertainPanel() }
+        uncertainHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.5, execute: work)
+    }
+
+    private func hideUncertainPanel() {
+        uncertainHideWork?.cancel()
+        uncertainHideWork = nil
+        uncertainPanel?.close()
+        uncertainPanel = nil
+    }
+
     private func makeHandPenMenuBarImage() -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let img = NSImage(size: size, flipped: false) { _ in
@@ -785,7 +928,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ]
 
         let width: CGFloat = 410
-        let height: CGFloat = 612
+        let height: CGFloat = 636
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -1005,6 +1148,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             y: y
         )
 
+        y -= 24
+        let uncertainCb = makeWhiteCheckbox(
+            title: AppL10n.s("Show Suggestions for Uncertain Words", "Emin Olunmayan Kelimeler İçin Öneri Göster"),
+            checked: uncertainSuggestionsEnabled,
+            y: y
+        )
+
         y -= 30
         let statusLbl = makeLabel("", x: 20, y: y, w: 370, bold: false, size: 11.5)
 
@@ -1050,6 +1200,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.selectionIconEnabled = (iconCb.state == .on)
             UserDefaults.standard.set(self.selectionIconEnabled, forKey: "selectionIconEnabled")
             if !self.selectionIconEnabled { self.hideSelectionIcon() }
+            self.uncertainSuggestionsEnabled = (uncertainCb.state == .on)
+            UserDefaults.standard.set(self.uncertainSuggestionsEnabled, forKey: "uncertainSuggestionsEnabled")
+            if !self.uncertainSuggestionsEnabled { self.hideUncertainPanel() }
 
             var payload: [String: Any] = [
                 "type": "setConfig",
@@ -1489,6 +1642,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return Unmanaged.passUnretained(event)
         }
 
+        if uncertainPanel != nil {
+            DispatchQueue.main.async { [weak self] in self?.hideUncertainPanel() }
+        }
+
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         if frontBundle != lastAppBundleId {
             lastAppBundleId = frontBundle
@@ -1573,8 +1730,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if typed.count == 1, let ch = typed.first, boundaryChars.contains(ch) {
             let isReturnKey = (ch == "\r" || ch == "\n" || keyCode == 36 || keyCode == 76)
-            if wordBuffer.count >= 2 && !isFocusedFieldSecure() {
-                let currentWord = wordBuffer
+            let isSecure = isFocusedFieldSecure()
+            // Sync partial wordBuffer (e.g. after Backspace/arrow/click editing mid-word) from AX if available.
+            var resolvedWord = wordBuffer
+            if !isSecure, let axWord = focusedWordBeforeCaret(), !axWord.isEmpty {
+                if resolvedWord.isEmpty || (axWord.count > resolvedWord.count && axWord.hasSuffix(resolvedWord)) {
+                    resolvedWord = axWord
+                }
+            }
+            if resolvedWord.count >= 2 && !isSecure {
+                let currentWord = resolvedWord
                 let appName = frontBundle.isEmpty ? "macos" : frontBundle
                 let resp = worker.sendSync([
                     "type": "checkWord",
@@ -1608,6 +1773,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                     replaceWordSmart(original: currentWord, with: replacement + typed, allowOptionWordDelete: true)
                     return nil
+                } else if !isReturnKey,
+                          uncertainSuggestionsEnabled,
+                          let resp = resp,
+                          let decision = resp["decision"] as? String,
+                          decision == "uncertain",
+                          let rawCands = resp["candidates"] as? [[String: Any]] {
+                    var seen = Set<String>()
+                    let candWords: [String] = rawCands.compactMap { item in
+                        guard let w = item["word"] as? String, !w.isEmpty, w != currentWord, seen.insert(w).inserted else { return nil }
+                        return w
+                    }
+                    pushContextToken(currentWord)
+                    lastUndo = nil
+                    if !candWords.isEmpty {
+                        let frontApp = NSWorkspace.shared.frontmostApplication
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self = self else { return }
+                            self.showUncertainPanel(
+                                originalWord: currentWord,
+                                boundaryChar: typed,
+                                candidates: candWords,
+                                targetApp: frontApp,
+                                appName: appName,
+                                anchorRect: self.getFocusedSelectionScreenRect() ?? self.getFocusedElementFrameRect()
+                            )
+                        }
+                    }
                 } else {
                     pushContextToken(currentWord)
                     lastUndo = nil
@@ -1734,7 +1926,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func enableManualAXIfNeeded(for app: NSRunningApplication?) {
+        guard let pid = app?.processIdentifier, !manualAXEnabledPids.contains(pid) else { return }
+        manualAXEnabledPids.insert(pid)
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.03)
+        _ = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
+
+    private func getFocusedElementFrameRect() -> NSRect? {
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.04)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef else { return nil }
+        let axEl = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(axEl, 0.04)
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axEl, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(axEl, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let pVal = posRef, let sVal = sizeRef else { return nil }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(pVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sVal as! AXValue, .cgSize, &sz),
+              sz.width > 0 || sz.height > 0 else { return nil }
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+        let cocoaY = primaryHeight - pt.y - sz.height
+        return NSRect(x: pt.x, y: cocoaY, width: min(sz.width, 160), height: sz.height)
+    }
+
     private func getFocusedSelectionScreenRect() -> NSRect? {
+        enableManualAXIfNeeded(for: NSWorkspace.shared.frontmostApplication)
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.05)
         var focusedRef: CFTypeRef?
@@ -1751,38 +1976,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         var rangeValToMeasure = rangeVal
         var cfRange = CFRange(location: 0, length: 0)
-        if AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.length > 1 {
+        let hasCFRange = AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange)
+        if hasCFRange, cfRange.length > 1 {
             var endRange = CFRange(location: cfRange.location + cfRange.length - 1, length: 1)
             if let endVal = AXValueCreate(.cfRange, &endRange) {
                 rangeValToMeasure = endVal
             }
         }
         var boundsRef: CFTypeRef?
-        if AXUIElementCopyParameterizedAttributeValue(
+        var ok = AXUIElementCopyParameterizedAttributeValue(
             axEl,
             kAXBoundsForRangeParameterizedAttribute as CFString,
             rangeValToMeasure,
             &boundsRef
-        ) != .success {
-            guard AXUIElementCopyParameterizedAttributeValue(
-                axEl,
-                kAXBoundsForRangeParameterizedAttribute as CFString,
-                rangeVal,
-                &boundsRef
-            ) == .success else { return nil }
-        }
-        guard let boundsVal = boundsRef else {
-            return nil
-        }
+        ) == .success
         var axRect = CGRect.zero
-        guard AXValueGetValue(boundsVal as! AXValue, .cgRect, &axRect),
-              axRect.width > 0 || axRect.height > 0 else {
+        if ok, let bv = boundsRef {
+            _ = AXValueGetValue(bv as! AXValue, .cgRect, &axRect)
+        }
+        // For a 0-length caret, some apps return an empty or whole-field rect; try the char right before the caret.
+        let bogusCaretRect = hasCFRange && cfRange.length == 0 && (axRect.width > 40 || axRect.height > 36 || (axRect.width == 0 && axRect.height == 0))
+        if (!ok || bogusCaretRect), hasCFRange, cfRange.length == 0, cfRange.location > 0 {
+            var prevCharRange = CFRange(location: cfRange.location - 1, length: 1)
+            if let prevVal = AXValueCreate(.cfRange, &prevCharRange) {
+                var prevBounds: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(
+                    axEl,
+                    kAXBoundsForRangeParameterizedAttribute as CFString,
+                    prevVal,
+                    &prevBounds
+                ) == .success, let pbv = prevBounds {
+                    var prevRect = CGRect.zero
+                    if AXValueGetValue(pbv as! AXValue, .cgRect, &prevRect),
+                       prevRect.width > 0 || prevRect.height > 0,
+                       prevRect.width <= 40 && prevRect.height <= 36 {
+                        axRect = prevRect
+                        ok = true
+                    }
+                }
+            }
+        }
+        guard ok,
+              axRect.width > 0 || axRect.height > 0,
+              !(hasCFRange && cfRange.length <= 1 && (axRect.width > 50 || axRect.height > 36)) else {
             return nil
         }
         // Convert top-left AX global coordinates to Cocoa bottom-left screen coordinates
         let primaryHeight = NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
         let cocoaY = primaryHeight - axRect.origin.y - axRect.size.height
         return NSRect(x: axRect.origin.x, y: cocoaY, width: axRect.size.width, height: axRect.size.height)
+    }
+
+    /// Reads the trailing word immediately before the caret via Accessibility (used when editing mid-word).
+    private func focusedWordBeforeCaret() -> String? {
+        enableManualAXIfNeeded(for: NSWorkspace.shared.frontmostApplication)
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.03)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef else { return nil }
+        let axEl = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(axEl, 0.03)
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axEl, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rangeVal = rangeRef else { return nil }
+        var cfRange = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange),
+              cfRange.length == 0,
+              cfRange.location > 0 else { return nil }
+
+        let sliceLen = min(48, cfRange.location)
+        var sliceRange = CFRange(location: cfRange.location - sliceLen, length: sliceLen)
+        var snippet: String?
+        if let sliceVal = AXValueCreate(.cfRange, &sliceRange) {
+            var strRef: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                axEl,
+                kAXStringForRangeParameterizedAttribute as CFString,
+                sliceVal,
+                &strRef
+            ) == .success, let s = strRef as? String {
+                snippet = s
+            }
+        }
+        if snippet == nil {
+            var countRef: CFTypeRef?
+            let smallDoc = AXUIElementCopyAttributeValue(axEl, kAXNumberOfCharactersAttribute as CFString, &countRef) != .success
+                || ((countRef as? Int) ?? 0) <= 4096
+            if smallDoc {
+                var valRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(axEl, kAXValueAttribute as CFString, &valRef) == .success,
+                   let full = valRef as? String {
+                    let utf16 = full.utf16
+                    if cfRange.location <= utf16.count {
+                        let endIdx = utf16.index(utf16.startIndex, offsetBy: cfRange.location)
+                        let startIdx = utf16.index(endIdx, offsetBy: -sliceLen)
+                        snippet = String(utf16[startIdx..<endIdx])
+                    }
+                }
+            }
+        }
+        guard let text = snippet,
+              let match = text.range(of: "[\\p{L}\\p{N}'\\u2019-]+$", options: .regularExpression) else {
+            return nil
+        }
+        return String(text[match])
     }
 
     private func triggerGlobalSelectionMenu() {

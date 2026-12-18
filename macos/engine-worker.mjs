@@ -296,6 +296,20 @@ export async function handleRequest(req) {
     return { ok: true, id: req.id, ...result };
   }
 
+  if (req.type === "recordAccept") {
+    const orig = trLower(req.originalWord);
+    const chosen = trLower(req.chosenWord);
+    const appDomain = String(req.appName || "macos").trim().toLowerCase();
+    if (chosen) {
+      recordWordUsage(chosen, "", appDomain);
+      if (orig && orig !== chosen) {
+        PersonalModel.learnCharEdits(userHabits, orig, chosen, 0.5);
+      }
+      scheduleSaveHabits(userHabits);
+    }
+    return { ok: true, id: req.id };
+  }
+
   if (req.type === "recordUndo") {
     const orig = trLower(req.originalWord);
     const corr = trLower(req.correctedWord);
