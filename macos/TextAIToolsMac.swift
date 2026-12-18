@@ -13,6 +13,54 @@ final class InlineActionPanel: NSPanel {
     }
 }
 
+/// Small floating ✦ badge shown next to a text selection. Never becomes key/main, so the app the
+/// user is typing in keeps focus (its popovers stay open).
+final class SelectionIconPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+final class SelectionIconView: NSView {
+    var onClick: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { onClick?() }
+    override func draw(_ dirtyRect: NSRect) {
+        // Mirrors the browser extension's .trigger-btn: round, cyan-to-navy gradient, cyan border, white ✦.
+        let inset = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let circle = NSBezierPath(ovalIn: inset)
+        let gradient = NSGradient(
+            starting: NSColor(calibratedRed: 10 / 255, green: 166 / 255, blue: 199 / 255, alpha: 0.78),
+            ending: NSColor(calibratedRed: 10 / 255, green: 41 / 255, blue: 107 / 255, alpha: 0.88)
+        )
+        gradient?.draw(in: circle, angle: -45)
+        NSColor(calibratedRed: 89 / 255, green: 230 / 255, blue: 245 / 255, alpha: 0.45).setStroke()
+        circle.lineWidth = 1
+        circle.stroke()
+
+        // Smooth concave 4-point sparkle matching the browser extension's ✦ shape and ~80% tip-to-tip ratio.
+        let c = NSPoint(x: bounds.midX, y: bounds.midY)
+        let r = min(bounds.width, bounds.height) * 0.40
+        let k = r * 0.15
+        let path = NSBezierPath()
+        path.move(to: NSPoint(x: c.x, y: c.y + r))
+        path.curve(to: NSPoint(x: c.x + r, y: c.y),
+                   controlPoint1: NSPoint(x: c.x, y: c.y + k),
+                   controlPoint2: NSPoint(x: c.x + k, y: c.y))
+        path.curve(to: NSPoint(x: c.x, y: c.y - r),
+                   controlPoint1: NSPoint(x: c.x + k, y: c.y),
+                   controlPoint2: NSPoint(x: c.x, y: c.y - k))
+        path.curve(to: NSPoint(x: c.x - r, y: c.y),
+                   controlPoint1: NSPoint(x: c.x, y: c.y - k),
+                   controlPoint2: NSPoint(x: c.x - k, y: c.y))
+        path.curve(to: NSPoint(x: c.x, y: c.y + r),
+                   controlPoint1: NSPoint(x: c.x - k, y: c.y),
+                   controlPoint2: NSPoint(x: c.x, y: c.y + k))
+        path.close()
+        NSColor.white.setFill()
+        path.fill()
+    }
+}
+
 struct GlassThemePreset {
     let id: String
     let name: String
@@ -175,6 +223,11 @@ final class LiquidGlassContainer: NSView {
         addSubview(backdrop)
 
         applyTheme()
+    }
+
+    /// Removes content views but keeps the blur and gradient background layers.
+    func clearContent() {
+        subviews.filter { $0 !== blurView && $0 !== backdrop }.forEach { $0.removeFromSuperview() }
     }
 
     func applyTheme() {
@@ -429,7 +482,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         "com.operasoftware.Opera",
         "com.operasoftware.OperaGX",
         "com.brave.Browser",
-        "com.microsoft.edgemac"
+        "com.microsoft.edgemac",
+        "com.kagi.kagimacOS",
+        "com.kagi.kagimacOS.RC"
     ]
     private let boundaryChars: Set<Character> = [" ", "\n", "\r", ".", ",", "!", "?", ";", ":"]
 
@@ -452,6 +507,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var actionPanel: InlineActionPanel?
     private var savedFrontApp: NSRunningApplication?
     private var mouseMonitor: Any?
+    private var selectionIconMonitor: Any?
+    private var selectionIconPanel: NSPanel?
+    private var selectionIconHideWork: DispatchWorkItem?
+    private var mouseDownPoint: NSPoint = .zero
+    private var selectionIconEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "selectionIconEnabled") == nil { return true }
+        return UserDefaults.standard.bool(forKey: "selectionIconEnabled")
+    }()
 
     private struct HotkeyConfig {
         var keyCode: Int64 = 47
@@ -475,6 +538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         loadSavedHotkey()
         requestAccessibilityIfNeeded()
         startMouseMonitor()
+        startSelectionIconMonitor()
         startEventTap()
         startAutoUpdateLoop()
         if eventTap == nil {
@@ -499,21 +563,132 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(m)
             mouseMonitor = nil
         }
+        if let m = selectionIconMonitor {
+            NSEvent.removeMonitor(m)
+            selectionIconMonitor = nil
+        }
         worker?.stop()
     }
 
     private func startMouseMonitor() {
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self = self else { return }
             self.wordBuffer = ""
             self.lastUndo = nil
+            if event.type == .leftMouseDown { self.mouseDownPoint = NSEvent.mouseLocation }
             DispatchQueue.main.async {
+                self.hideSelectionIcon()
                 if let panel = self.actionPanel, panel.isVisible {
                     panel.close()
                     self.actionPanel = nil
                 }
             }
         }
+    }
+
+    // MARK: - Selection ✦ Icon
+
+    private func startSelectionIconMonitor() {
+        selectionIconMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .keyDown]) { [weak self] event in
+            guard let self = self else { return }
+            if event.type == .keyDown {
+                // Select-all (⌘A / Ctrl+A) creates a selection without the mouse: show the icon for it too.
+                let isSelectAll = event.keyCode == 0 && !event.modifierFlags.intersection([.command, .control]).isEmpty
+                DispatchQueue.main.async { self.hideSelectionIcon() }
+                if isSelectAll {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                        self?.evaluateSelectionIcon(clickCount: 0, upPoint: NSEvent.mouseLocation, viaSelectAll: true)
+                    }
+                }
+                return
+            }
+            let clickCount = event.clickCount
+            let upPoint = NSEvent.mouseLocation
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.evaluateSelectionIcon(clickCount: clickCount, upPoint: upPoint)
+            }
+        }
+    }
+
+    /// true = text selected, false = nothing selected, nil = app does not expose selection via AX.
+    private func focusedSelectedTextState() -> Bool? {
+        let sys = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(sys, 0.05)
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef else { return nil }
+        let axEl = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(axEl, 0.05)
+        var textRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axEl, kAXSelectedTextAttribute as CFString, &textRef) == .success else { return nil }
+        let text = (textRef as? String) ?? ""
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func evaluateSelectionIcon(clickCount: Int, upPoint: NSPoint, viaSelectAll: Bool = false) {
+        guard selectionIconEnabled, !isRecordingHotkey else { hideSelectionIcon(); return }
+        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        if bundle == Bundle.main.bundleIdentifier
+            || ignoredTerminals.contains(bundle)
+            || (skipBrowsers && browserBundleIds.contains(bundle)) {
+            hideSelectionIcon()
+            return
+        }
+        let dragged = hypot(upPoint.x - mouseDownPoint.x, upPoint.y - mouseDownPoint.y) > 6
+        // Apps without AX selection support: fall back to drag / double-click gestures.
+        let hasSelection = focusedSelectedTextState() ?? (viaSelectAll || dragged || clickCount >= 2)
+        guard hasSelection else { hideSelectionIcon(); return }
+        showSelectionIcon(near: getFocusedSelectionScreenRect(), fallback: upPoint)
+    }
+
+    private func showSelectionIcon(near rect: NSRect?, fallback point: NSPoint) {
+        hideSelectionIcon()
+        let size: CGFloat = 22
+        var origin: NSPoint
+        if let r = rect {
+            origin = NSPoint(x: r.maxX + 6, y: r.minY - size - 4)
+        } else {
+            origin = NSPoint(x: point.x + 10, y: point.y - size - 10)
+        }
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main
+        if let vf = screen?.visibleFrame {
+            origin.x = max(vf.minX + 4, min(vf.maxX - size - 4, origin.x))
+            origin.y = max(vf.minY + 4, min(vf.maxY - size - 4, origin.y))
+        }
+
+        let panel = SelectionIconPanel(
+            contentRect: NSRect(x: origin.x, y: origin.y, width: size, height: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isReleasedWhenClosed = false
+
+        let iconView = SelectionIconView(frame: NSRect(x: 0, y: 0, width: size, height: size))
+        iconView.onClick = { [weak self] in
+            guard let self = self else { return }
+            self.hideSelectionIcon()
+            self.triggerGlobalSelectionMenu()
+        }
+        panel.contentView = iconView
+        panel.orderFrontRegardless()
+        selectionIconPanel = panel
+
+        let work = DispatchWorkItem { [weak self] in self?.hideSelectionIcon() }
+        selectionIconHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: work)
+    }
+
+    private func hideSelectionIcon() {
+        selectionIconHideWork?.cancel()
+        selectionIconHideWork = nil
+        selectionIconPanel?.close()
+        selectionIconPanel = nil
     }
 
     private func makeHandPenMenuBarImage() -> NSImage {
@@ -610,7 +785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ]
 
         let width: CGFloat = 410
-        let height: CGFloat = 588
+        let height: CGFloat = 612
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
             styleMask: [.titled, .closable, .fullSizeContentView],
@@ -823,6 +998,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             y: y
         )
 
+        y -= 24
+        let iconCb = makeWhiteCheckbox(
+            title: AppL10n.s("Show ✦ Icon Next to Selected Text", "Seçili Metnin Yanında ✦ Simgesi Göster"),
+            checked: selectionIconEnabled,
+            y: y
+        )
+
         y -= 30
         let statusLbl = makeLabel("", x: 20, y: y, w: 370, bold: false, size: 11.5)
 
@@ -865,6 +1047,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.autoUpdateEnabled = (autoUpdCb.state == .on)
             UserDefaults.standard.set(self.autoUpdateEnabled, forKey: "autoUpdateEnabled")
             if self.autoUpdateEnabled { self.startAutoUpdateLoop() } else { self.updateTimer?.invalidate(); self.updateTimer = nil }
+            self.selectionIconEnabled = (iconCb.state == .on)
+            UserDefaults.standard.set(self.selectionIconEnabled, forKey: "selectionIconEnabled")
+            if !self.selectionIconEnabled { self.hideSelectionIcon() }
 
             var payload: [String: Any] = [
                 "type": "setConfig",
@@ -1564,14 +1749,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let rangeVal = rangeRef else {
             return nil
         }
+        var rangeValToMeasure = rangeVal
+        var cfRange = CFRange(location: 0, length: 0)
+        if AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.length > 1 {
+            var endRange = CFRange(location: cfRange.location + cfRange.length - 1, length: 1)
+            if let endVal = AXValueCreate(.cfRange, &endRange) {
+                rangeValToMeasure = endVal
+            }
+        }
         var boundsRef: CFTypeRef?
-        guard AXUIElementCopyParameterizedAttributeValue(
+        if AXUIElementCopyParameterizedAttributeValue(
             axEl,
             kAXBoundsForRangeParameterizedAttribute as CFString,
-            rangeVal,
+            rangeValToMeasure,
             &boundsRef
-        ) == .success,
-              let boundsVal = boundsRef else {
+        ) != .success {
+            guard AXUIElementCopyParameterizedAttributeValue(
+                axEl,
+                kAXBoundsForRangeParameterizedAttribute as CFString,
+                rangeVal,
+                &boundsRef
+            ) == .success else { return nil }
+        }
+        guard let boundsVal = boundsRef else {
             return nil
         }
         var axRect = CGRect.zero
@@ -1586,6 +1786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func triggerGlobalSelectionMenu() {
+        hideSelectionIcon()
         savedFrontApp = NSWorkspace.shared.frontmostApplication
         let selectionRect = getFocusedSelectionScreenRect()
         let pb = NSPasteboard.general
@@ -1764,7 +1965,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         contentView.addSubview(askField)
 
-        NSApp.activate(ignoringOtherApps: true)
+        // Do not activate this app: the panel is non-activating, and activating would make the
+        // frontmost app resign focus (closing its popovers and losing in-progress typing).
         panel.makeKeyAndOrderFront(nil)
         actionPanel = panel
     }
@@ -1775,7 +1977,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         history: [[String: String]] = [],
         panel: InlineActionPanel
     ) {
-        panel.contentView?.subviews.forEach { $0.removeFromSuperview() }
+        (panel.contentView as? LiquidGlassContainer)?.clearContent()
         if let cv = panel.contentView {
             addGlassHeader(to: cv, width: panel.frame.width, height: panel.frame.height, panel: panel)
             let statusLbl = NSTextField(labelWithString: "Thinking…")
@@ -1818,7 +2020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let w = panel.frame.width
         let h = panel.frame.height
         guard let contentView = panel.contentView else { return }
-        contentView.subviews.forEach { $0.removeFromSuperview() }
+        (contentView as? LiquidGlassContainer)?.clearContent()
         addGlassHeader(to: contentView, width: w, height: h, panel: panel)
 
         let scroll = NSScrollView(frame: NSRect(x: 10, y: 42, width: w - 20, height: h - 76))
@@ -1870,7 +2072,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         previousClipboard: String?,
         panel: InlineActionPanel
     ) {
-        panel.contentView?.subviews.forEach { $0.removeFromSuperview() }
+        (panel.contentView as? LiquidGlassContainer)?.clearContent()
         if let cv = panel.contentView {
             addGlassHeader(to: cv, width: panel.frame.width, height: panel.frame.height, panel: panel)
             let statusLbl = NSTextField(labelWithString: "Running \(label)…")
@@ -1911,7 +2113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let mode = (resp["mode"] as? String) ?? "modal"
                 if mode == "replace" {
                     panel.close()
-                    self.pasteReplacement(resultText, restoreClipboard: previousClipboard)
+                    self.pasteReplacement(resultText)
                 } else {
                     self.showPanelResult(text: resultText, isError: false, previousClipboard: previousClipboard, panel: panel)
                 }
@@ -1919,7 +2121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func pasteReplacement(_ text: String, restoreClipboard: String?) {
+    /// The result stays on the clipboard afterwards so it is never lost if the paste fails.
+    private func pasteReplacement(_ text: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
@@ -1932,12 +2135,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in
             self?.postCommandKey(virtualKey: 9) // 'v'
-            if let prev = restoreClipboard {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
-                    pb.clearContents()
-                    pb.setString(prev, forType: .string)
-                }
-            }
         }
     }
 
@@ -1950,8 +2147,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panel.setFrame(frame, display: true)
         }
         guard let contentView = panel.contentView else { return }
-        contentView.subviews.forEach { $0.removeFromSuperview() }
+        (contentView as? LiquidGlassContainer)?.clearContent()
         addGlassHeader(to: contentView, width: newWidth, height: newHeight, panel: panel)
+
+        if !isError && !text.isEmpty {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+        }
 
         let scroll = NSScrollView(frame: NSRect(x: 12, y: 44, width: newWidth - 24, height: newHeight - 78))
         scroll.hasVerticalScroller = true
@@ -1987,7 +2190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             replaceBtn.action = #selector(ActionTarget.handleClick(_:))
             ActionTarget.shared.register(button: replaceBtn) { [weak self, weak panel] in
                 panel?.close()
-                self?.pasteReplacement(text, restoreClipboard: previousClipboard)
+                self?.pasteReplacement(text)
             }
             contentView.addSubview(replaceBtn)
         }

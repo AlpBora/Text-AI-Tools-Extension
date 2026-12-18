@@ -1155,8 +1155,20 @@
   function getCaretOrSelectionRect(el, rangeSnapshot) {
     const host = resolveEditableTarget(el);
     if (!host) {
-      if (rangeSnapshot?.domRange && typeof rangeSnapshot.domRange.getBoundingClientRect === "function") {
-        const r = rangeSnapshot.domRange.getBoundingClientRect();
+      const domRange = rangeSnapshot?.domRange;
+      if (domRange && typeof domRange.getClientRects === "function") {
+        const rects = domRange.getClientRects();
+        if (rects && rects.length > 0) {
+          for (let i = rects.length - 1; i >= 0; i--) {
+            const r = rects[i];
+            if (r && (r.width > 0 || r.height > 0)) {
+              return { top: r.top, left: r.left, bottom: r.bottom, right: r.right, width: r.width, height: r.height };
+            }
+          }
+        }
+      }
+      if (domRange && typeof domRange.getBoundingClientRect === "function") {
+        const r = domRange.getBoundingClientRect();
         if (r && (r.width > 0 || r.height > 0)) {
           return { top: r.top, left: r.left, bottom: r.bottom, right: r.right, width: r.width, height: r.height };
         }

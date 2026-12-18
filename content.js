@@ -694,6 +694,7 @@
         .trigger-btn {
           position: fixed;
           pointer-events: auto;
+          box-sizing: border-box;
           width: 26px;
           height: 26px;
           border-radius: 999px;
@@ -702,7 +703,7 @@
           backdrop-filter: blur(12px) saturate(160%);
           -webkit-backdrop-filter: blur(12px) saturate(160%);
           color: #ffffff;
-          font-size: 13px;
+          font-size: 24px;
           font-weight: 700;
           line-height: 1;
           display: inline-flex;
@@ -711,7 +712,7 @@
           cursor: pointer;
           box-shadow: 0 6px 16px rgba(4, 24, 62, 0.32);
           transition: transform 0.12s ease, box-shadow 0.12s ease;
-          padding: 0;
+          padding: 0 0 3px 0;
         }
         .trigger-btn:hover {
           transform: scale(1.08);
