@@ -138,7 +138,7 @@
     h.domainCounts[dom][w] = Math.min(500, (Number(h.domainCounts[dom][w]) || 0) + weight);
   }
 
-  function scoreCharHabit(inputWord, candidateWord, habits) {
+  function scoreCharHabit(inputWord, candidateWord, habits, opts) {
     if (!habits || !habits.charEdits) return 0;
     const ops = extractEditOps(inputWord, candidateWord);
     if (ops.length === 0) return 0;
@@ -148,6 +148,10 @@
       if (cnt > 0) {
         total += Math.min(0.055, Math.log2(cnt + 1) * 0.018);
       }
+    }
+    if (opts && opts.preferFewerEdits) {
+      // Parsimony mode (macOS app): candidates needing fewer character edits win.
+      return Number((Math.min(0.055, total) - (ops.length - 1) * 0.04).toFixed(4));
     }
     return Math.min(0.11, total);
   }

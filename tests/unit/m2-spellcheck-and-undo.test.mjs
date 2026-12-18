@@ -549,6 +549,185 @@ describe("M2: Turkish Morphology, Deasciifier, Homographs & Ambiguity Integratio
     assert.equal(chainRes.decision, "auto_correct");
     assert.equal(chainRes.replacement, "leştirilmemiş");
   });
+
+  it("auto-corrects 1-letter typos (orjinal -> orijinal), agglutinative root+suffix typos (garatiemek/garantilemk/kulanmissam), and contextual mi/mı/mu/mü harmony", () => {
+    const orj = SpellcheckEngine.checkWord({
+      word: "orjinal",
+      contextTokens: ["yoksa"],
+      primaryLang: "tr",
+      secondaryLang: "en",
+      lexiconsByLang: LEXICONS,
+      autoCorrectEnabled: true,
+    });
+    assert.equal(orj.decision, "auto_correct");
+    assert.equal(orj.replacement, "orijinal");
+
+    for (const [typo, ctx, expected] of [
+      ["garatiemek", ["hatasız", "bağlantı"], "garantilemek"],
+      ["garantilemk", ["bağlantı"], "garantilemek"],
+      ["garantlemek", ["bağlantı"], "garantilemek"],
+      ["kulanmissam", ["yanlış", "harf"], "kullanmışsam"],
+      ["yapıyrum", ["ben"], "yapıyorum"],
+      ["oluşturme", ["yeni"], "oluşturma"],
+      ["koycam", ["buraya"], "koyacağım"],
+      ["etcem", ["devam"], "edeceğim"],
+      ["yapcam", ["bunu"], "yapacağım"],
+      ["gidicem", ["yarın"], "gideceğim"],
+      ["yapcaz", ["ne"], "yapacağız"],
+      ["suanki", ["durum"], "şu anki"],
+      ["şuanki", ["durum"], "şu anki"],
+      ["ceviriyo", ["bunu"], "çeviriyor"],
+      ["çeviriyo", ["bunu"], "çeviriyor"],
+      ["söylüyo", ["bana"], "söylüyor"],
+      ["hergün", ["bunu"], "her gün"],
+      ["nezaman", ["geldi"], "ne zaman"],
+      ["buarada", ["sen"], "bu arada"],
+      ["buşekilde", ["oldu"], "bu şekilde"],
+    ]) {
+      const res = SpellcheckEngine.checkWord({
+        word: typo,
+        contextTokens: ctx,
+        primaryLang: "tr",
+        secondaryLang: "en",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+      });
+      assert.equal(res.decision, "auto_correct", `Expected auto_correct for "${typo}", got ${res.decision}`);
+      assert.equal(res.replacement, expected);
+    }
+
+    // Contextual Turkish question particle vowel harmony
+    for (const [word, prev, expected] of [
+      ["mi", "hesap", "mı"],
+      ["mi", "devam", "mı"],
+      ["mi", "oldu", "mu"],
+      ["mi", "alkol", "mü"],
+      ["mı", "saat", "mi"],
+      ["misin", "hazır", "mısın"],
+    ]) {
+      const res = SpellcheckEngine.checkWord({
+        word,
+        contextTokens: [prev],
+        primaryLang: "tr",
+        secondaryLang: "en",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+      });
+      assert.equal(res.decision, "auto_correct", `Expected "${prev} ${word}" -> "${expected}"`);
+      assert.equal(res.replacement, expected);
+    }
+
+    // Inverse-harmony valid forms & noun collision safety
+    for (const [word, prev] of [
+      ["mi", "saat"],
+      ["mi", "hayal"],
+      ["mü", "alkol"],
+      ["müdür", "okul"],
+    ]) {
+      const res = SpellcheckEngine.checkWord({
+        word,
+        contextTokens: [prev],
+        primaryLang: "tr",
+        secondaryLang: "en",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+      });
+      assert.equal(res.decision, "valid", `Expected "${prev} ${word}" to remain valid`);
+    }
+
+    // Open-source CSpell tech words (logout, signup, frontend, etc.) stay valid and phonetic guesses never blind auto-correct via wordCounts
+    for (const techWord of ["logout", "signup", "signin", "localhost", "frontend", "backend", "webhook", "typescript", "sdk"]) {
+      const res = SpellcheckEngine.checkWord({
+        word: techWord,
+        contextTokens: ["önce"],
+        primaryLang: "tr",
+        secondaryLang: "en",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+        userHabits: { wordCounts: { liquid: 15 } },
+      });
+      assert.equal(res.decision, "valid", `Expected "${techWord}" to be valid, got ${res.decision} (${res.replacement})`);
+    }
+
+    const phoneticGuard = SpellcheckEngine.checkWord({
+      word: "lagaut",
+      contextTokens: ["önce"],
+      primaryLang: "tr",
+      secondaryLang: "en",
+      lexiconsByLang: LEXICONS,
+      autoCorrectEnabled: true,
+      userHabits: { wordCounts: { liquid: 20 } },
+    });
+    assert.notEqual(phoneticGuard.decision, "auto_correct", "Phonetic-only guess must not blind auto-correct via wordCounts");
+
+    for (const abbr of ["ist", "ank", "tbmm", "kdv"]) {
+      const res = SpellcheckEngine.checkWord({
+        word: abbr,
+        contextTokens: ["yarın"],
+        primaryLang: "tr",
+        secondaryLang: "en",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+      });
+      assert.equal(res.decision, "valid", `Expected Zemberek abbreviation "${abbr}" to be valid`);
+    }
+
+    for (const copula of ["idi", "idim", "idik", "imiş", "ise", "isek", "iken"]) {
+      const res = SpellcheckEngine.checkWord({
+        word: copula,
+        contextTokens: ["öyle"],
+        primaryLang: "tr",
+        secondaryLang: "en",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+      });
+      assert.equal(res.decision, "valid", `Expected Turkish copula "${copula}" to be valid`);
+    }
+
+    const skyrimRes = SpellcheckEngine.checkWord({
+      word: "Skyrim",
+      contextTokens: ["sonra"],
+      primaryLang: "tr",
+      secondaryLang: "en",
+      lexiconsByLang: LEXICONS,
+      autoCorrectEnabled: true,
+    });
+    assert.notEqual(skyrimRes.decision, "auto_correct", "Mid-sentence capitalized proper noun must not be auto-corrected");
+
+    for (const [shorthand, expanded] of [
+      ["fln", "falan"],
+      ["tmm", "tamam"],
+      ["slm", "selam"],
+      ["mrb", "merhaba"],
+      ["nbr", "naber"],
+      ["tşk", "teşekkürler"],
+      ["cnm", "canım"],
+      ["krdş", "kardeş"],
+    ]) {
+      const res = SpellcheckEngine.checkWord({
+        word: shorthand,
+        contextTokens: ["öyle"],
+        primaryLang: "tr",
+        secondaryLang: "en",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+      });
+      assert.equal(res.decision, "auto_correct", `Expected "${shorthand}" -> "${expanded}"`);
+      assert.equal(res.replacement, expanded);
+    }
+
+    for (const unknownAbbr of ["llm", "ssh", "jwt", "kbs"]) {
+      const res = SpellcheckEngine.checkWord({
+        word: unknownAbbr,
+        contextTokens: ["bu"],
+        primaryLang: "tr",
+        secondaryLang: "en",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+      });
+      assert.notEqual(res.decision, "auto_correct", `Unknown vowelless acronym "${unknownAbbr}" must not be blindly auto-corrected`);
+    }
+  });
 });
 
 describe("M2: Bilingual Code-Switching & Custom Unbundled Languages", () => {
@@ -836,7 +1015,8 @@ describe("M5 Regression: Bilingual Context, Non-Latin Script Guard & Transpositi
       autoCorrectEnabled: true,
     });
     assert.notEqual(yapicam.replacement, "yapıcım");
-    assert.notEqual(yapicam.decision, "auto_correct");
+    assert.equal(yapicam.decision, "auto_correct");
+    assert.equal(yapicam.replacement, "yapacağım");
 
     const kom = SpellcheckEngine.checkWord({
       word: "komunikeysin",

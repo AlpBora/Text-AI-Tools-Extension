@@ -257,7 +257,7 @@ export async function handleRequest(req) {
       model: nextModel,
       ...(typeof req.askModel === "string" ? { askModel: req.askModel.trim() } : {}),
       ...(req.primaryLanguage ? { primaryLanguage: String(req.primaryLanguage) } : {}),
-      ...(req.secondaryLanguage ? { secondaryLanguage: String(req.secondaryLanguage) } : {}),
+      ...(typeof req.secondaryLanguage === "string" ? { secondaryLanguage: req.secondaryLanguage.trim() } : {}),
       ...(typeof req.autoCorrectEnabled === "boolean" ? { autoCorrectEnabled: req.autoCorrectEnabled } : {}),
       ...(req.model ? { model: String(req.model).trim() } : {}),
       ...(req.hotkey && typeof req.hotkey === "object" ? { hotkey: req.hotkey } : {}),
@@ -281,6 +281,7 @@ export async function handleRequest(req) {
       lexiconsByLang,
       autoCorrectEnabled: config.autoCorrectEnabled !== false,
       userHabits,
+      preferFewerEdits: true,
       context: { domain: appDomain },
     });
 

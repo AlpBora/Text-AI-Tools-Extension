@@ -146,7 +146,7 @@ function initOptions() {
     }
     syncProviderUI(providerSelect.value, { updateModel: false });
     primaryLanguageInput.value = settings.primaryLanguage || DEFAULT_PRIMARY_LANGUAGE;
-    secondaryLanguageInput.value = settings.secondaryLanguage || DEFAULT_SECONDARY_LANGUAGE;
+    secondaryLanguageInput.value = settings.secondaryLanguage ?? "";
     spellcheckEnabledCheckbox.checked = settings.spellcheckEnabled;
     autoCorrectEnabledCheckbox.checked = settings.autoCorrectEnabled;
     copyOnReplaceCheckbox.checked = settings.copyOnReplace;
@@ -183,7 +183,7 @@ providerSelect.addEventListener("change", () => {
     const model = modelInput.value.trim() || profile.defaultModel;
     const askModel = askModelInput ? askModelInput.value.trim() : "";
     const primaryLanguage = primaryLanguageInput.value.trim() || DEFAULT_PRIMARY_LANGUAGE;
-    const secondaryLanguage = secondaryLanguageInput.value.trim() || DEFAULT_SECONDARY_LANGUAGE;
+    const secondaryLanguage = secondaryLanguageInput.value.trim();
     const spellcheckEnabled = spellcheckEnabledCheckbox.checked;
     const autoCorrectEnabled = autoCorrectEnabledCheckbox.checked;
     const copyOnReplace = copyOnReplaceCheckbox.checked;

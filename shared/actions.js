@@ -237,9 +237,12 @@ const CONTEXTUAL_WORD_SCHEMA = {
 
 export function buildSystemPrompt(actionId, { primaryLanguage, secondaryLanguage } = {}) {
   const primary = (primaryLanguage || DEFAULT_PRIMARY_LANGUAGE).trim() || DEFAULT_PRIMARY_LANGUAGE;
-  const secondary = (secondaryLanguage || DEFAULT_SECONDARY_LANGUAGE).trim() || DEFAULT_SECONDARY_LANGUAGE;
+  const secondary = secondaryLanguage !== undefined ? String(secondaryLanguage).trim() : DEFAULT_SECONDARY_LANGUAGE;
 
   if (actionId === "translate") {
+    if (!secondary) {
+      return `Translate the following text naturally and fluently into ${primary}. Output only the translation, with no extra explanation.`;
+    }
     return `Detect the language of the following text. If the text is in ${primary}, translate it naturally and fluently into ${secondary}. Otherwise, translate it naturally and fluently into ${primary}. Output only the translation, with no extra explanation.`;
   }
   if (actionId === "summarize") {
@@ -263,7 +266,7 @@ export async function getSettings() {
     model: (data.model || profile.defaultModel).trim() || profile.defaultModel,
     askModel: (data.askModel || "").trim(),
     primaryLanguage: (data.primaryLanguage || DEFAULT_PRIMARY_LANGUAGE).trim() || DEFAULT_PRIMARY_LANGUAGE,
-    secondaryLanguage: (data.secondaryLanguage || DEFAULT_SECONDARY_LANGUAGE).trim() || DEFAULT_SECONDARY_LANGUAGE,
+    secondaryLanguage: data.secondaryLanguage !== undefined ? String(data.secondaryLanguage).trim() : DEFAULT_SECONDARY_LANGUAGE,
     copyOnReplace: Boolean(data.copyOnReplace),
     spellcheckEnabled: data.spellcheckEnabled !== undefined ? Boolean(data.spellcheckEnabled) : true,
     autoCorrectEnabled: data.autoCorrectEnabled !== undefined ? Boolean(data.autoCorrectEnabled) : true

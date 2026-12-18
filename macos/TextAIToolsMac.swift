@@ -21,6 +21,18 @@ struct GlassThemePreset {
     let borderRGB: (CGFloat, CGFloat, CGFloat)
     let primaryRGB: (CGFloat, CGFloat, CGFloat)
     let hoverRGB: (CGFloat, CGFloat, CGFloat)
+
+    var localizedName: String {
+        switch id {
+        case "default": return AppL10n.s("Ocean Turquoise (Default)", "Okyanus Turkuazı (Varsayılan)")
+        case "emerald": return AppL10n.s("Neon Emerald", "Neon Zümrüt")
+        case "violet": return AppL10n.s("Electric Violet", "Elektrik Moru")
+        case "amber": return AppL10n.s("Solar Amber", "Güneş Kehribarı")
+        case "rose": return AppL10n.s("Neon Rose", "Neon Gül")
+        case "graphite": return AppL10n.s("Smoked Graphite", "Dumanlı Grafit")
+        default: return name
+        }
+    }
 }
 
 enum GlassTheme {
@@ -667,23 +679,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         providerPopup.selectItem(at: selectedIdx)
         generalView.addSubview(providerPopup)
 
+        func setReadablePlaceholder(_ field: NSTextField, _ text: String) {
+            field.placeholderAttributedString = NSAttributedString(
+                string: text,
+                attributes: [.foregroundColor: NSColor.white.withAlphaComponent(0.70)]
+            )
+        }
+
         y -= 26
-        let baseUrlLabel = makeLabel("Custom Base URL (OpenAI-Compatible)", x: 20, y: y, w: 370, bold: false, size: 11)
+        let baseUrlLabel = makeLabel(AppL10n.s("Custom Base URL (OpenAI-Compatible)", "Özel Base URL (OpenAI Uyumlu)"), x: 20, y: y, w: 370, bold: false, size: 11)
         y -= 24
         let baseUrlField = NSTextField(frame: NSRect(x: 20, y: y, width: 370, height: 22))
-        baseUrlField.placeholderString = "http://localhost:11434/v1"
+        setReadablePlaceholder(baseUrlField, "http://localhost:11434/v1")
         baseUrlField.stringValue = curBaseUrl
         generalView.addSubview(baseUrlField)
 
         y -= 28
-        _ = makeLabel("API Key (stored in macOS Keychain)", x: 20, y: y, w: 370)
+        _ = makeLabel(AppL10n.s("API Key (stored in macOS Keychain)", "API Anahtarı (macOS Keychain'de saklanır)"), x: 20, y: y, w: 370)
         y -= 26
         let apiKeyField = NSSecureTextField(frame: NSRect(x: 20, y: y, width: 370, height: 24))
-        apiKeyField.placeholderString = hasKey ? "Saved in Keychain — enter new key to replace" : "AIza... / sk-... / sk-or-... / sk-ant-..."
+        setReadablePlaceholder(apiKeyField, hasKey
+            ? AppL10n.s("Saved in Keychain — enter new key to replace", "Keychain'de kayıtlı — değiştirmek için yeni anahtar girin")
+            : "AIza... / sk-... / sk-or-... / sk-ant-...")
         generalView.addSubview(apiKeyField)
 
         y -= 28
-        _ = makeLabel("AI Model (Proofread, Translate, Summarize…)", x: 20, y: y, w: 370)
+        _ = makeLabel(AppL10n.s("AI Model (Proofread, Translate, Summarize…)", "AI Modeli (Düzelt, Çevir, Özetle…)"), x: 20, y: y, w: 370)
         y -= 26
         let modelBox = NSComboBox(frame: NSRect(x: 20, y: y, width: 370, height: 24))
         modelBox.isEditable = true
@@ -691,12 +712,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         generalView.addSubview(modelBox)
 
         y -= 28
-        _ = makeLabel("Ask AI Model (Q&A / Follow-up — optional)", x: 20, y: y, w: 370)
+        _ = makeLabel(AppL10n.s("Ask AI Model (Q&A / Follow-up — optional)", "Soru-Cevap Modeli (Ask AI / Devam — isteğe bağlı)"), x: 20, y: y, w: 370)
         y -= 26
         let askModelBox = NSComboBox(frame: NSRect(x: 20, y: y, width: 370, height: 24))
         askModelBox.isEditable = true
         askModelBox.completes = true
-        askModelBox.placeholderString = "Same as above (e.g. gemini-3.8-flash)"
+        setReadablePlaceholder(askModelBox, AppL10n.s("Same as above (e.g. gemini-3.8-flash)", "Yukarıdakiyle aynı (ör. gemini-3.8-flash)"))
         generalView.addSubview(askModelBox)
 
         func syncProviderModels(resetModel: Bool) {
@@ -713,7 +734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 askModelBox.stringValue = ""
             }
             let isCustom = (p.id == "custom")
-            baseUrlLabel.alphaValue = isCustom ? 1.0 : 0.45
+            baseUrlLabel.alphaValue = isCustom ? 1.0 : 0.72
             baseUrlField.isEnabled = isCustom
         }
         modelBox.stringValue = curModel
@@ -727,23 +748,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         y -= 30
-        _ = makeLabel("Primary Language", x: 20, y: y, w: 175)
-        _ = makeLabel("Secondary Language", x: 215, y: y, w: 175)
+        _ = makeLabel(AppL10n.s("Primary Language", "Birincil Dil"), x: 20, y: y, w: 175)
+        _ = makeLabel(AppL10n.s("Secondary Language", "İkincil Dil (isteğe bağlı)"), x: 215, y: y, w: 175)
         y -= 26
-        let primaryField = NSTextField(frame: NSRect(x: 20, y: y, width: 175, height: 24))
+        let commonLanguages = ["Turkish", "English", "German", "French", "Spanish", "Italian", "Portuguese", "Dutch", "Russian", "Arabic", "Japanese", "Korean", "Chinese"]
+        let disabledLangLabel = AppL10n.s("None (Disabled)", "Yok (Devre Dışı)")
+        let primaryField = NSComboBox(frame: NSRect(x: 20, y: y, width: 175, height: 24))
+        primaryField.isEditable = true
+        primaryField.completes = true
+        primaryField.addItems(withObjectValues: commonLanguages)
         primaryField.stringValue = curPrimary
         generalView.addSubview(primaryField)
-        let secondaryField = NSTextField(frame: NSRect(x: 215, y: y, width: 175, height: 24))
-        secondaryField.stringValue = curSecondary
+        let secondaryField = NSComboBox(frame: NSRect(x: 215, y: y, width: 175, height: 24))
+        secondaryField.isEditable = true
+        secondaryField.completes = true
+        secondaryField.addItems(withObjectValues: [disabledLangLabel] + commonLanguages)
+        setReadablePlaceholder(secondaryField, disabledLangLabel)
+        secondaryField.stringValue = curSecondary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? disabledLangLabel : curSecondary
         generalView.addSubview(secondaryField)
 
         y -= 32
-        _ = makeLabel("Global Shortcut", x: 20, y: y, w: 120)
+        _ = makeLabel(AppL10n.s("Global Shortcut", "Genel Kısayol"), x: 20, y: y, w: 120)
         let shortcutVal = makeLabel(hotkey.label, x: 145, y: y, w: 145, bold: false, size: 12)
         settingsShortcutLabel = shortcutVal
         shortcutVal.textColor = .white
         let changeHkBtn = GlassActionButton(frame: NSRect(x: 298, y: y - 4, width: 92, height: 24))
-        changeHkBtn.title = "  Change…"
+        changeHkBtn.title = "  " + AppL10n.s("Change…", "Değiştir…")
         changeHkBtn.target = ActionTarget.shared
         changeHkBtn.action = #selector(ActionTarget.handleClick(_:))
         ActionTarget.shared.register(button: changeHkBtn) { [weak self] in
@@ -781,14 +811,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         y -= 32
         let skipCb = makeWhiteCheckbox(
-            title: "Skip Chromium/Orion Browsers (Use Browser Extension)",
+            title: AppL10n.s("Skip Chromium/Orion Browsers (Use Browser Extension)", "Tarayıcıları Atla (Tarayıcı Eklentisini Kullan)"),
             checked: skipBrowsers,
             y: y
         )
 
         y -= 24
         let autoUpdCb = makeWhiteCheckbox(
-            title: "Auto-Update in Background (5m local / 1h GitHub)",
+            title: AppL10n.s("Auto-Update in Background (5m local / 1h GitHub)", "Arka Planda Otomatik Güncelle (5dk yerel / 1sa GitHub)"),
             checked: autoUpdateEnabled,
             y: y
         )
@@ -797,7 +827,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let statusLbl = makeLabel("", x: 20, y: y, w: 370, bold: false, size: 11.5)
 
         let permBtn = GlassActionButton(frame: NSRect(x: 20, y: 18, width: 110, height: 28))
-        permBtn.title = "  Permissions"
+        permBtn.title = "  " + AppL10n.s("Permissions", "İzinler")
         permBtn.target = ActionTarget.shared
         permBtn.action = #selector(ActionTarget.handleClick(_:))
         ActionTarget.shared.register(button: permBtn) { [weak self] in
@@ -806,7 +836,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         generalView.addSubview(permBtn)
 
         let updBtn = GlassActionButton(frame: NSRect(x: 138, y: 18, width: 124, height: 28))
-        updBtn.title = "  Check Updates"
+        updBtn.title = "  " + AppL10n.s("Check Updates", "Güncelleme Denetle")
         updBtn.target = ActionTarget.shared
         updBtn.action = #selector(ActionTarget.handleClick(_:))
         ActionTarget.shared.register(button: updBtn) { [weak self] in
@@ -815,7 +845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         generalView.addSubview(updBtn)
 
         let saveBtn = GlassActionButton(frame: NSRect(x: 270, y: 18, width: 120, height: 28))
-        saveBtn.title = "  Save Settings"
+        saveBtn.title = "  " + AppL10n.s("Save Settings", "Ayarları Kaydet")
         saveBtn.isPrimaryGlass = true
         saveBtn.target = ActionTarget.shared
         saveBtn.action = #selector(ActionTarget.handleClick(_:))
@@ -828,7 +858,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let chosenBase = baseUrlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let newKey = apiKeyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let pLang = primaryField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            let sLang = secondaryField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sLangRaw = secondaryField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sLang = (sLangRaw == disabledLangLabel || sLangRaw == "None (Disabled)" || sLangRaw == "Yok (Devre Dışı)") ? "" : sLangRaw
 
             self.skipBrowsers = (skipCb.state == .on)
             self.autoUpdateEnabled = (autoUpdCb.state == .on)
@@ -842,23 +873,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 "model": chosenModel.isEmpty ? (providers[idx].models.first ?? "gemini-3.5-flash-lite") : chosenModel,
                 "askModel": chosenAskModel,
                 "primaryLanguage": pLang.isEmpty ? "Turkish" : pLang,
-                "secondaryLanguage": sLang.isEmpty ? "English" : sLang
+                "secondaryLanguage": sLang
             ]
             if !newKey.isEmpty {
                 payload["apiKey"] = newKey
                 apiKeyField.stringValue = ""
-                apiKeyField.placeholderString = "Saved in Keychain ✓"
+                setReadablePlaceholder(apiKeyField, AppL10n.s("Saved in Keychain ✓", "Keychain'de kayıtlı ✓"))
             }
             _ = self.worker.sendSync(payload, timeoutMs: 1200)
-            statusLbl.stringValue = "Settings saved ✓"
+            statusLbl.stringValue = AppL10n.s("Settings saved ✓", "Ayarlar kaydedildi ✓")
         }
         generalView.addSubview(saveBtn)
 
         // --- Appearance Tab ---
         var ay = bodyFrame.height - 28
-        _ = makeLabel("Color Theme (Fixed Liquid-Glass Gradient)", x: 20, y: ay, w: 370, parent: appearanceView)
+        _ = makeLabel(AppL10n.s("Color Theme (Fixed Liquid-Glass Gradient)", "Renk Teması (Sabit Liquid-Glass Geçişi)"), x: 20, y: ay, w: 370, parent: appearanceView)
         ay -= 22
-        _ = makeLabel("All themes preserve the same bright-to-deep liquid glass gradient.", x: 20, y: ay, w: 370, bold: false, size: 11, parent: appearanceView)
+        _ = makeLabel(AppL10n.s("All themes preserve the same bright-to-deep liquid glass gradient.", "Tüm temalar aynı açık-koyu liquid glass geçiş yapısını korur."), x: 20, y: ay, w: 370, bold: false, size: 11, parent: appearanceView)
 
         var themeButtons: [(id: String, btn: NSButton)] = []
         let opacityValueLbl = makeLabel("\(Int(round(GlassTheme.opacityScale * 100)))%", x: 330, y: bodyFrame.height - 266, w: 60, bold: true, size: 12, parent: appearanceView)
@@ -914,7 +945,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let para = NSMutableParagraphStyle()
             para.alignment = .center
             swatch.attributedTitle = NSAttributedString(
-                string: preset.name,
+                string: preset.localizedName,
                 attributes: [
                     .foregroundColor: NSColor.white,
                     .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
@@ -931,8 +962,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             themeButtons.append((preset.id, swatch))
         }
 
-        _ = makeLabel("Liquid Glass Strength (Opacity)", x: 20, y: bodyFrame.height - 266, w: 300, parent: appearanceView)
-        _ = makeLabel("Lower = more transparent glass, higher = deeper color tint.", x: 20, y: bodyFrame.height - 318, w: 370, bold: false, size: 11, parent: appearanceView)
+        _ = makeLabel(AppL10n.s("Liquid Glass Strength (Opacity)", "Liquid Glass Gücü (Opaklık)"), x: 20, y: bodyFrame.height - 266, w: 300, parent: appearanceView)
+        _ = makeLabel(AppL10n.s("Lower = more transparent glass, higher = deeper color tint.", "Düşük = daha şeffaf cam, yüksek = daha yoğun renk."), x: 20, y: bodyFrame.height - 318, w: 370, bold: false, size: 11, parent: appearanceView)
 
         ActionTarget.shared.register(button: opacitySlider) {
             GlassTheme.opacityScale = CGFloat(opacitySlider.doubleValue)
@@ -940,7 +971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let resetBtn = GlassActionButton(frame: NSRect(x: 20, y: 18, width: 170, height: 28))
-        resetBtn.title = "  Reset to Default"
+        resetBtn.title = "  " + AppL10n.s("Reset to Default", "Varsayılana Sıfırla")
         resetBtn.target = ActionTarget.shared
         resetBtn.action = #selector(ActionTarget.handleClick(_:))
         ActionTarget.shared.register(button: resetBtn) {
@@ -1302,8 +1333,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if flags.contains(.maskCommand) && !flags.contains(.maskShift) && keyCode == 6 /* Z */ {
             if let undo = lastUndo, Date().timeIntervalSince(undo.timestamp) < 12.0 {
                 lastUndo = nil
-                let deleteCount = undo.correctedWord.count + undo.boundaryChar.count
-                replacePreviousChars(deleteCount: deleteCount, with: undo.originalWord + undo.boundaryChar)
+                replaceWordSmart(
+                    original: undo.correctedWord + undo.boundaryChar,
+                    with: undo.originalWord + undo.boundaryChar,
+                    allowOptionWordDelete: false
+                )
                 worker.sendAsync(["type": "recordUndo", "originalWord": undo.originalWord, "correctedWord": undo.correctedWord]) { _ in }
                 return nil
             }
@@ -1329,8 +1363,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if keyCode == 51 {
             if let undo = lastUndo, Date().timeIntervalSince(undo.timestamp) < 12.0, wordBuffer.isEmpty {
                 lastUndo = nil
-                let deleteCount = undo.correctedWord.count + undo.boundaryChar.count
-                replacePreviousChars(deleteCount: deleteCount, with: undo.originalWord + undo.boundaryChar)
+                replaceWordSmart(
+                    original: undo.correctedWord + undo.boundaryChar,
+                    with: undo.originalWord + undo.boundaryChar,
+                    allowOptionWordDelete: false
+                )
                 worker.sendAsync(["type": "recordUndo", "originalWord": undo.originalWord, "correctedWord": undo.correctedWord]) { _ in }
                 return nil
             }
@@ -1350,6 +1387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let typed = String(utf16CodeUnits: chars, count: actualLen)
 
         if typed.count == 1, let ch = typed.first, boundaryChars.contains(ch) {
+            let isReturnKey = (ch == "\r" || ch == "\n" || keyCode == 36 || keyCode == 76)
             if wordBuffer.count >= 2 && !isFocusedFieldSecure() {
                 let currentWord = wordBuffer
                 let appName = frontBundle.isEmpty ? "macos" : frontBundle
@@ -1367,13 +1405,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                    let replacement = resp["replacement"] as? String,
                    replacement != currentWord {
                     pushContextToken(replacement)
+                    if isReturnKey {
+                        lastUndo = nil
+                        replaceWordSmart(original: currentWord, with: replacement, allowOptionWordDelete: true)
+                        let returnKeyCode: CGKeyCode = (keyCode == 76) ? 76 : 36
+                        let returnFlags = flags
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                            self?.postKey(virtualKey: returnKeyCode, flags: returnFlags)
+                        }
+                        return nil
+                    }
                     lastUndo = UndoRecord(
                         originalWord: currentWord,
                         correctedWord: replacement,
                         boundaryChar: typed,
                         timestamp: Date()
                     )
-                    replacePreviousChars(deleteCount: currentWord.count, with: replacement + typed)
+                    replaceWordSmart(original: currentWord, with: replacement + typed, allowOptionWordDelete: true)
                     return nil
                 } else {
                     pushContextToken(currentWord)
@@ -1407,18 +1455,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func replacePreviousChars(deleteCount: Int, with replacement: String) {
-        let src = CGEventSource(stateID: .privateState)
-        for _ in 0..<deleteCount {
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: true),
-               let up = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: false) {
-                down.setIntegerValueField(.eventSourceUserData, value: TAIT_MAGIC_USERDATA)
-                up.setIntegerValueField(.eventSourceUserData, value: TAIT_MAGIC_USERDATA)
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
-            }
+    private func replaceWordSmart(original: String, with replacement: String, allowOptionWordDelete: Bool) {
+        // Compute common character prefix so unchanged leading letters are never deleted
+        let origChars = Array(original)
+        let repChars = Array(replacement)
+        var common = 0
+        while common < origChars.count && common < repChars.count && origChars[common] == repChars[common] {
+            common += 1
         }
-        let utf16 = Array(replacement.utf16)
+        let diffDeleteCount = origChars.count - common
+        let repSuffix = String(repChars[common...])
+
+        if diffDeleteCount <= 3 {
+            replacePreviousChars(deleteCount: diffDeleteCount, with: repSuffix)
+            return
+        }
+
+        // For 4+ char deletions of a pure letter word, use single Option+Backspace instead of N Backspaces
+        let isPureLetters = original.range(of: "^\\p{L}+$", options: .regularExpression) != nil
+        if allowOptionWordDelete && isPureLetters {
+            postKey(virtualKey: 51, flags: .maskAlternate)
+            postUnicodeString(replacement)
+            return
+        }
+
+        replacePreviousChars(deleteCount: diffDeleteCount, with: repSuffix)
+    }
+
+    private func postUnicodeString(_ text: String) {
+        let src = CGEventSource(stateID: .privateState)
+        let utf16 = Array(text.utf16)
         let chunkSize = 16
         var idx = 0
         while idx < utf16.count {
@@ -1426,6 +1492,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var slice = Array(utf16[idx..<end])
             if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
                let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                down.flags = []
+                up.flags = []
                 down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
                 down.setIntegerValueField(.eventSourceUserData, value: TAIT_MAGIC_USERDATA)
@@ -1437,7 +1505,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func replacePreviousChars(deleteCount: Int, with replacement: String) {
+        let src = CGEventSource(stateID: .privateState)
+        for _ in 0..<deleteCount {
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: true),
+               let up = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: false) {
+                down.flags = []
+                up.flags = []
+                down.setIntegerValueField(.eventSourceUserData, value: TAIT_MAGIC_USERDATA)
+                up.setIntegerValueField(.eventSourceUserData, value: TAIT_MAGIC_USERDATA)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        postUnicodeString(replacement)
+    }
+
     // MARK: - Global Hotkey (Right Cmd + .) Selection Menu
+
+    private func postKey(virtualKey: CGKeyCode, flags: CGEventFlags) {
+        let src = CGEventSource(stateID: .privateState)
+        if let down = CGEvent(keyboardEventSource: src, virtualKey: virtualKey, keyDown: true),
+           let up = CGEvent(keyboardEventSource: src, virtualKey: virtualKey, keyDown: false) {
+            down.flags = flags
+            up.flags = flags
+            down.setIntegerValueField(.eventSourceUserData, value: TAIT_MAGIC_USERDATA)
+            up.setIntegerValueField(.eventSourceUserData, value: TAIT_MAGIC_USERDATA)
+            down.post(tap: .cghidEventTap)
+            up.post(tap: .cghidEventTap)
+        }
+    }
 
     private func postCommandKey(virtualKey: CGKeyCode) {
         let src = CGEventSource(stateID: .privateState)
@@ -1614,7 +1711,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         addGlassHeader(to: contentView, width: width, height: height, panel: panel)
 
         let actions: [(id: String, title: String, key: String, primary: Bool)] = [
-            ("fix", AppL10n.s("1. Proofread", "1. Redaksiyon"), "1", true),
+            ("fix", AppL10n.s("1. Proofread", "1. Düzelt"), "1", true),
             ("concise", AppL10n.s("2. Shorten", "2. Kısalt"), "2", false),
             ("professional", AppL10n.s("3. Professional", "3. Profesyonel"), "3", false),
             ("translate", AppL10n.s("4. Translate (TR↔EN)", "4. Çevir (TR↔EN)"), "4", false),

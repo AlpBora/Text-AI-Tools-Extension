@@ -575,12 +575,15 @@
       }
     }
 
+    const acceptedSet = new Set(Array.isArray(lexicon.accepted) ? lexicon.accepted : []);
+
     const index = {
       langKey,
       foldFn,
       total,
       maxFreq,
       exactMap,
+      acceptedSet,
       foldedMap,
       wordsArr,
       foldedArr,
@@ -705,6 +708,7 @@
     const idx = getLexiconIndex(lexicon, profile);
     if (!idx) return false;
     if (idx.exactMap.has(lower)) return true;
+    if (idx.acceptedSet && idx.acceptedSet.has(lower)) return true;
 
     if (langId !== "tr" && lower.includes("'")) {
       if (lower.endsWith("'s") && lower.length > 3 && idx.exactMap.has(lower.slice(0, -2))) {
@@ -790,8 +794,15 @@
           const freq = idx.exactMap.get(mLower) || 0;
           const isColloquial = m.reason === "colloquial_repair";
           const isFoldedOnly = m.reason === "folded_morph" || m.reason === "folded_root";
+          const isSuffixTypoRepair =
+            m.reason === "suffix_typo_repair" && (freq >= 200 || (m.stemLen || 0) >= 5);
+          const isStemTypoReinflect = m.reason === "stem_typo_reinflect" && (m.stemLen || 0) >= 4;
+          const isStemAndSuffixRepair =
+            m.reason === "stem_and_suffix_typo_repair" && (m.stemLen || 0) >= 5 && cleanWord.length >= 8;
           const isStrictRepair =
             isColloquial ||
+            isSuffixTypoRepair ||
+            isStemTypoReinflect ||
             m.reason === "vowel_drop_repair" ||
             m.reason === "voicing_repair" ||
             (m.reason === "morph_repair" && !m.hasVowelRepair);
@@ -803,17 +814,27 @@
                 typeof m.stem === "string" &&
                 m.stem.length >= 4 &&
                 /[çğıöşü]/.test(m.stem)));
-          const isStrongRepair = isStrictRepair || isAttestedHarmonyRepair;
+          const isStrongRepair = isStrictRepair || isAttestedHarmonyRepair || isStemAndSuffixRepair;
           const base = isColloquial
             ? 0.96
             : isFoldedOnly
               ? 0.82
-              : isStrongRepair
-                ? 0.79
-                : m.reason === "morph_repair"
-                  ? 0.62
-                  : 0.60;
-          const effFreq = isColloquial && freq === 0 ? 750 : freq;
+              : isSuffixTypoRepair || isStemTypoReinflect
+                ? 0.80
+                : isStemAndSuffixRepair
+                  ? 0.69
+                  : isStrongRepair
+                    ? 0.79
+                    : m.reason === "morph_repair"
+                      ? 0.62
+                      : 0.60;
+          const effFreq = isColloquial && freq === 0
+            ? 750
+            : freq > 0
+              ? freq
+              : m.stemFreq
+                ? Math.round(m.stemFreq * 0.7)
+                : 0;
           const normScore = Number(
             Math.min(0.985, base + (m.score ? Math.min(0.11, m.score * 0.08) : 0) + (effFreq / idx.maxFreq) * 0.07 - i * 0.03).toFixed(4)
           );
@@ -824,9 +845,10 @@
             source: isColloquial ? "colloquial" : "morph",
             lang: "tr",
             freq: effFreq,
-            weightedDist: isFoldedOnly || isColloquial ? 0.15 : 0.55,
-            rawDist: 1,
+            weightedDist: isFoldedOnly || isColloquial ? 0.15 : isStemAndSuffixRepair ? 1.5 : 0.55,
+            rawDist: m.rawDist || 1,
             morphAllowAutoCorrect: isColloquial || isFoldedOnly || isStrongRepair,
+            morphRequireStrongMargin: isStemAndSuffixRepair,
           });
         }
       }
@@ -1095,7 +1117,8 @@
     const COLLOQUIAL_TR_KEYS = new Set([
       "bikac", "bisi", "bisey", "birsey", "bisiler", "biseyler", "birseyler",
       "hersey", "hicbi", "hicbisi", "hicbirsey", "bitakim", "heralde", "galba",
-      "yalnis", "yanliz", "noldu", "nolur", "noluyo", "noluyor", "napiyon", "napiyosun", "napiyom"
+      "yalnis", "yanliz", "noldu", "nolur", "noluyo", "noluyor", "napiyon", "napiyosun", "napiyom",
+      "fln", "tmm", "slm", "mrb", "nbr", "tsk", "cnm", "krds", "byk", "kck",
     ]);
     const isColloquialTrKey = activeWithLexicon.includes("tr") && COLLOQUIAL_TR_KEYS.has(trFoldWord);
 
@@ -1105,6 +1128,27 @@
       if (isValidInSingleLexicon(cleanWord, langId, normLexicons[langId], profile, morph)) {
         if (langId === "tr" && (preDeascTr || isColloquialTrKey)) {
           continue;
+        }
+        if (
+          langId === "tr" &&
+          prevContextToken &&
+          !hasStrongEnContext &&
+          cleanWord === trLowerWord &&
+          morph &&
+          typeof morph.repairQuestionParticle === "function"
+        ) {
+          const qp = morph.repairQuestionParticle(cleanWord, prevContextToken, normLexicons.tr);
+          if (qp && qp.expected) {
+            const cased = applyCasing(qp.expected, cleanWord, "tr");
+            const cands = [{ word: cased, score: 0.95, source: "morph", lang: "tr" }];
+            return {
+              valid: false,
+              decision: autoCorrectEnabled ? "auto_correct" : "uncertain",
+              detectedLang: "tr",
+              ...(autoCorrectEnabled ? { replacement: cased } : {}),
+              candidates: cands,
+            };
+          }
         }
         if (langId === "tr" && trHomographAlts && trHomographAlts.length > 0) {
           const cands = [
@@ -1216,6 +1260,41 @@
       }
     }
 
+    // 1c. English missing-apostrophe contractions (e.g., dont -> don't, didnt -> didn't)
+    if (activeWithLexicon.includes("en") && !cleanWord.includes("'")) {
+      const EN_CONTRACTION_MAP = {
+        dont: "don't",
+        didnt: "didn't",
+        doesnt: "doesn't",
+        isnt: "isn't",
+        arent: "aren't",
+        wasnt: "wasn't",
+        werent: "weren't",
+        hasnt: "hasn't",
+        havent: "haven't",
+        hadnt: "hadn't",
+        couldnt: "couldn't",
+        wouldnt: "wouldn't",
+        shouldnt: "shouldn't",
+        mustnt: "mustn't",
+        youre: "you're",
+        theyre: "they're",
+      };
+      const enLow = cleanWord.toLowerCase();
+      const fixedContraction = EN_CONTRACTION_MAP[enLow];
+      if (fixedContraction) {
+        const cased = applyCasing(fixedContraction, cleanWord, "en");
+        const cand = [{ word: cased, score: 0.96, source: "edit", lang: "en" }];
+        return {
+          valid: false,
+          decision: autoCorrectEnabled ? "auto_correct" : "uncertain",
+          detectedLang: "en",
+          ...(autoCorrectEnabled ? { replacement: cased } : {}),
+          candidates: cand,
+        };
+      }
+    }
+
     // 2. Guard for active unbundled languages
     for (const langId of orderedActive) {
       if (!normLexicons[langId]) {
@@ -1313,7 +1392,7 @@
               habitBonus += personalModel.scoreDomain(domain, c.lowerWord, userHabits);
             }
             if (c.source === "edit" || c.source === "morph" || c.source === "phonetic" || c.source === "deasciify") {
-              habitBonus += personalModel.scoreCharHabit(cleanWord, c.lowerWord, userHabits);
+              habitBonus += personalModel.scoreCharHabit(cleanWord, c.lowerWord, userHabits, opts);
             }
           }
         }
@@ -1380,6 +1459,7 @@
             rawDist: minR,
             source: keepPrevSource ? prev.source : c.source,
             morphAllowAutoCorrect: c.morphAllowAutoCorrect ?? prev.morphAllowAutoCorrect,
+            morphRequireStrongMargin: c.morphRequireStrongMargin ?? prev.morphRequireStrongMargin,
           });
         } else {
           prev.weightedDist = Math.min(prev.weightedDist, c.weightedDist);
@@ -1392,6 +1472,9 @@
           }
           if (c.morphAllowAutoCorrect !== undefined && prev.morphAllowAutoCorrect === undefined) {
             prev.morphAllowAutoCorrect = c.morphAllowAutoCorrect;
+          }
+          if (c.morphRequireStrongMargin !== undefined && prev.morphRequireStrongMargin === undefined) {
+            prev.morphRequireStrongMargin = c.morphRequireStrongMargin;
           }
         }
       }
@@ -1462,9 +1545,12 @@
           allowAutoCorrect = (trDeasciifyStatus === "unambiguous" && margin >= 0.02) || userHabitTieBreaker;
         } else if (top.source === "morph") {
           const weakOrZeroCompetitor = !sameLangCompetitor || (sameLangCompetitor.freq || 0) === 0;
+          const strongMarginOk = !top.morphRequireStrongMargin || (margin >= 0.08 && sameLangMargin >= 0.08);
+          const minMorphScore = top.morphRequireStrongMargin ? 0.74 : 0.78;
           allowAutoCorrect =
             top.morphAllowAutoCorrect !== false &&
-            top.score >= 0.78 &&
+            strongMarginOk &&
+            top.score >= minMorphScore &&
             (margin >= 0.04 || (weakOrZeroCompetitor && margin >= 0.02) || userHabitTieBreaker);
         } else if (top.source === "exact_fold") {
           allowAutoCorrect = top.score >= 0.80 && (margin >= 0.05 || userHabitTieBreaker);
@@ -1482,13 +1568,23 @@
             (!sameLangCompetitor ||
               (sameLangCompetitor.freq || 0) === 0 ||
               (top.freq || 0) - (sameLangCompetitor.freq || 0) >= 120);
+          const isSingleEditClear =
+            top.rawDist === 1 &&
+            top.weightedDist <= 1.0 &&
+            cleanWord.length >= 5 &&
+            (top.freq || 0) >= 250 &&
+            (!sameLangCompetitor ||
+              sameLangCompetitor.source === "phonetic" ||
+              (top.freq || 0) - (sameLangCompetitor.freq || 0) >= 120);
           const minSameLangMargin = userHabitTieBreaker
             ? 0.02
             : isFreqDominant
               ? 0.025
               : isHighFreqTransposition
                 ? 0.035
-                : 0.08;
+                : isSingleEditClear
+                  ? 0.05
+                  : 0.08;
           const minMargin = userHabitTieBreaker
             ? 0.02
             : isFreqDominant
@@ -1496,17 +1592,40 @@
               : isHighFreqTransposition
                 ? 0.035
                 : 0.05;
+          const minEditScore = isSingleEditClear ? 0.65 : 0.70;
           allowAutoCorrect =
             top.weightedDist <= 1.15 &&
             top.rawDist <= 2 &&
-            top.score >= 0.70 &&
+            top.score >= minEditScore &&
             ((top.freq || 0) >= 250 || topUserCount >= 1) &&
             sameLangMargin >= minSameLangMargin &&
             margin >= minMargin;
-        } else if (top.source === "phonetic" && userHabitTieBreaker && top.score >= 0.65) {
-          allowAutoCorrect = true;
         }
       }
+    }
+
+    const isVowellessShorthand =
+      cleanWord.length >= 2 &&
+      cleanWord.length <= 4 &&
+      !/[aeıioöuüâîûyAEIİOÖUÜÂÎÛY]/.test(cleanWord);
+    if (allowAutoCorrect && isVowellessShorthand && top.source !== "user_habit" && top.source !== "colloquial") {
+      allowAutoCorrect = false;
+    }
+
+    const isMidSentenceProperNoun =
+      cleanWord.length >= 4 &&
+      /^\p{Lu}\p{Ll}/u.test(cleanWord) &&
+      Boolean(prevContextToken) &&
+      !/[.?!…:\n]$/.test(String(prevContextToken).trim());
+    if (
+      allowAutoCorrect &&
+      isMidSentenceProperNoun &&
+      top.source !== "deasciify" &&
+      top.source !== "exact_fold" &&
+      top.source !== "user_habit" &&
+      top.source !== "colloquial"
+    ) {
+      allowAutoCorrect = false;
     }
 
     if (allowAutoCorrect) {

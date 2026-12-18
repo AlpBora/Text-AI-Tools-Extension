@@ -30,8 +30,15 @@ const SOURCES = {
   trFreq: "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/tr/tr_50k.txt",
   zemberekMaster: "https://raw.githubusercontent.com/ahmetaa/zemberek-nlp/master/morphology/src/main/resources/tr/master-dictionary.dict",
   zemberekProper: "https://raw.githubusercontent.com/ahmetaa/zemberek-nlp/master/morphology/src/main/resources/tr/proper.dict",
+  zemberekAbbr: "https://raw.githubusercontent.com/ahmetaa/zemberek-nlp/master/morphology/src/main/resources/tr/abbreviations.dict",
+  zemberekLoc: "https://raw.githubusercontent.com/ahmetaa/zemberek-nlp/master/morphology/src/main/resources/tr/locations-tr.dict",
+  zemberekPerson: "https://raw.githubusercontent.com/ahmetaa/zemberek-nlp/master/morphology/src/main/resources/tr/person-names.dict",
   trDic: "https://raw.githubusercontent.com/wooorm/dictionaries/main/dictionaries/tr/index.dic",
   trAff: "https://raw.githubusercontent.com/wooorm/dictionaries/main/dictionaries/tr/index.aff",
+  cspellSoftware: "https://raw.githubusercontent.com/streetsidesoftware/cspell-dicts/main/dictionaries/software-terms/dict/softwareTerms.txt",
+  cspellWebServices: "https://raw.githubusercontent.com/streetsidesoftware/cspell-dicts/main/dictionaries/software-terms/dict/webServices.txt",
+  cspellCompanies: "https://raw.githubusercontent.com/streetsidesoftware/cspell-dicts/main/dictionaries/companies/dict/companies.txt",
+  cspellGaming: "https://raw.githubusercontent.com/streetsidesoftware/cspell-dicts/main/dictionaries/gaming-terms/dict/gaming-terms.txt",
 };
 
 function trLower(str) {
@@ -174,7 +181,21 @@ const EN_CONTRACTIONS = [
   "there's", "here's", "let's", "ma'am", "o'clock"
 ];
 
-function buildEnglishLexicon(enFreqText, enDicText, enAffText) {
+function parseCspellWordList(text, minLen = 2) {
+  const out = [];
+  if (!text) return out;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const clean = line.replace(/^!+/, "").toLowerCase();
+    if (clean.length < minLen) continue;
+    if (!/^[a-z]+$/.test(clean)) continue;
+    out.push(clean);
+  }
+  return out;
+}
+
+function buildEnglishLexicon(enFreqText, enDicText, enAffText, cspellTexts = {}) {
   const scowlValid = expandHunspell(enDicText, enAffText, (s) => s.toLowerCase());
   for (const c of EN_CONTRACTIONS) scowlValid.add(c);
 
@@ -222,12 +243,28 @@ function buildEnglishLexicon(enFreqText, enDicText, enAffText) {
     }
   }
 
+  // Compile open-source domain/tech/company/gaming accepted list (does not pollute edit-distance index)
+  const acceptedSet = new Set();
+  const addAccepted = (list) => {
+    for (const w of list) {
+      if (!(w in words)) acceptedSet.add(w);
+    }
+  };
+  addAccepted(parseCspellWordList(cspellTexts.software, 3));
+  addAccepted(parseCspellWordList(cspellTexts.webServices, 3));
+  addAccepted(parseCspellWordList(cspellTexts.companies, 4));
+  addAccepted(parseCspellWordList(cspellTexts.gaming, 3));
+
+  const accepted = Array.from(acceptedSet).sort();
+
   return {
     version: 1,
     lang: "en",
-    source: "hermitdave/FrequencyWords (en_50k, MIT) validated against wooorm/dictionaries en (SCOWL)",
+    source: "hermitdave/FrequencyWords (en_50k, MIT) + wooorm/dictionaries en (SCOWL) + streetsidesoftware/cspell-dicts (MIT)",
     count: totalWords,
+    acceptedCount: accepted.length,
     words,
+    accepted,
   };
 }
 
@@ -331,7 +368,37 @@ function parseZemberekLine(line, defaultPos) {
   return { stem, posList: Array.from(mappedPos), attrs };
 }
 
-function buildTurkishLexicon(masterText, properText, trFreqText, trDicText, trAffText) {
+function trFold(str) {
+  return trLower(str)
+    .replace(/ç/g, "c")
+    .replace(/ğ/g, "g")
+    .replace(/ı/g, "i")
+    .replace(/ö/g, "o")
+    .replace(/ş/g, "s")
+    .replace(/ü/g, "u")
+    .replace(/â/g, "a")
+    .replace(/î/g, "i")
+    .replace(/û/g, "u");
+}
+
+function parseZemberekAccepted(text, minLen = 2) {
+  const out = [];
+  if (!text) return out;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const bracketIdx = line.indexOf("[");
+    const headword = (bracketIdx >= 0 ? line.slice(0, bracketIdx) : line).trim().replace(/\.$/, "");
+    if (!headword) continue;
+    const lower = trLower(headword);
+    if (lower.length < minLen) continue;
+    if (!/^[a-zçğıöşüâîû]+$/.test(lower)) continue;
+    out.push(lower);
+  }
+  return out;
+}
+
+function buildTurkishLexicon(masterText, properText, trFreqText, trDicText, trAffText, extraDicts = {}) {
   const rootMap = new Map(); // stem -> Set of "POS" or "POS|flags"
 
   const addRoot = (stem, pos, attrs) => {
@@ -449,14 +516,40 @@ function buildTurkishLexicon(masterText, properText, trFreqText, trDicText, trAf
     }
   }
 
+  // Build folded set of high-frequency diacritic Turkish words so abbreviations/places never mask common ASCII typos (e.g., uc -> üç, gore -> göre, simdi -> şimdi)
+  const dominantDiacriticFolded = new Set();
+  for (const [w, f] of Object.entries(words)) {
+    if (f >= 280 && /[çğıöşü]/.test(w)) {
+      dominantDiacriticFolded.add(trFold(w));
+    }
+  }
+
+  const acceptedSet = new Set();
+  const addTrAccepted = (list) => {
+    for (const w of list) {
+      if (w in words || w in roots) continue;
+      const isPureAscii = !/[çğıöşüâîû]/.test(w);
+      if (isPureAscii && dominantDiacriticFolded.has(w)) continue;
+      if (TurkishMorphology.isValidWord(w, morphLex)) continue;
+      acceptedSet.add(w);
+    }
+  };
+  addTrAccepted(parseZemberekAccepted(extraDicts.abbr, 2));
+  addTrAccepted(parseZemberekAccepted(extraDicts.person, 3));
+  addTrAccepted(parseZemberekAccepted(extraDicts.locations, 3));
+
+  const accepted = Array.from(acceptedSet).sort();
+
   return {
     version: 1,
     lang: "tr",
     source: "ahmetaa/zemberek-nlp (Apache-2.0) + hermitdave/FrequencyWords tr_50k (MIT) validated via TurkishMorphology",
     rootCount: Object.keys(roots).length,
     wordCount: Object.keys(words).length,
+    acceptedCount: accepted.length,
     roots,
     words,
+    accepted,
   };
 }
 
@@ -479,11 +572,17 @@ All lexicons in \`shared/lexicons/\` are compiled by \`scripts/build_lexicons.mj
   - \`dictionaries/tr\`: MIT License (Copyright (c) 2014 Harun Reşit Zafer)
 - **Usage**: Validation/filtering of OpenSubtitles corpus entries to eliminate subtitle typos and non-target-language artifacts.
 
-## 3. ahmetaa/zemberek-nlp (Turkish Morphological Lexicon)
-- **Files used**: \`morphology/src/main/resources/tr/master-dictionary.dict\`, \`proper.dict\`
+## 3. ahmetaa/zemberek-nlp (Turkish Morphological Lexicon, Abbreviations, Places & Names)
+- **Files used**: \`morphology/src/main/resources/tr/master-dictionary.dict\`, \`proper.dict\`, \`abbreviations.dict\`, \`locations-tr.dict\`, \`person-names.dict\`
 - **Repository**: https://github.com/ahmetaa/zemberek-nlp
 - **License**: Apache License 2.0 (Copyright 2018 Ahmet A. Akın, Mehmet D. Akın)
-- **Usage**: Turkish root lemmas, POS tags (\`Noun\`, \`Verb\`, \`Adj\`, \`Adv\`, \`Proper\`, \`Num\`, \`Other\`), and morphophonological irregularity flags (\`Voicing\`, \`NoVoicing\`, \`LastVowelDrop\`, \`InverseHarmony\`, \`Doubling\`, \`Aorist_A\`, \`Aorist_I\`, etc.).
+- **Usage**: Turkish root lemmas, POS tags, morphophonological irregularity flags, plus accepted Turkish abbreviations, place names, and person names.
+
+## 4. streetsidesoftware/cspell-dicts (Software, Web Services, Companies & Gaming)
+- **Files used**: \`dictionaries/software-terms/dict/softwareTerms.txt\`, \`webServices.txt\`, \`dictionaries/companies/dict/companies.txt\`, \`dictionaries/gaming-terms/dict/gaming-terms.txt\`
+- **Repository**: https://github.com/streetsidesoftware/cspell-dicts
+- **License**: MIT License (Copyright (c) Street Side Software)
+- **Usage**: Accepted English/global software, web service, company, and gaming terminology without polluting prose edit-distance candidates.
 `;
   fs.writeFileSync(path.join(OUT_DIR, "LICENSES.md"), md, "utf8");
 }
@@ -498,8 +597,15 @@ async function main() {
     trFreqText,
     masterText,
     properText,
+    zemberekAbbrText,
+    zemberekLocText,
+    zemberekPersonText,
     trDicText,
     trAffText,
+    cspellSoftwareText,
+    cspellWebServicesText,
+    cspellCompaniesText,
+    cspellGamingText,
   ] = await Promise.all([
     fetchCached("en_50k.txt", SOURCES.enFreq),
     fetchCached("en_index.dic", SOURCES.enDic),
@@ -507,21 +613,37 @@ async function main() {
     fetchCached("tr_50k.txt", SOURCES.trFreq),
     fetchCached("zemberek_master.dict", SOURCES.zemberekMaster),
     fetchCached("zemberek_proper.dict", SOURCES.zemberekProper),
+    fetchCached("zemberek_abbr.dict", SOURCES.zemberekAbbr),
+    fetchCached("zemberek_loc.dict", SOURCES.zemberekLoc),
+    fetchCached("zemberek_person.dict", SOURCES.zemberekPerson),
     fetchCached("tr_index.dic", SOURCES.trDic),
     fetchCached("tr_index.aff", SOURCES.trAff),
+    fetchCached("cspell_software.txt", SOURCES.cspellSoftware),
+    fetchCached("cspell_webservices.txt", SOURCES.cspellWebServices),
+    fetchCached("cspell_companies.txt", SOURCES.cspellCompanies),
+    fetchCached("cspell_gaming.txt", SOURCES.cspellGaming),
   ]);
 
   console.log("Compiling English lexicon...");
-  const enLexicon = buildEnglishLexicon(enFreqText, enDicText, enAffText);
+  const enLexicon = buildEnglishLexicon(enFreqText, enDicText, enAffText, {
+    software: cspellSoftwareText,
+    webServices: cspellWebServicesText,
+    companies: cspellCompaniesText,
+    gaming: cspellGamingText,
+  });
   const enOutPath = path.join(OUT_DIR, "en.json");
   fs.writeFileSync(enOutPath, JSON.stringify(enLexicon), "utf8");
-  console.log(`Wrote ${enOutPath}: ${enLexicon.count} words (${(fs.statSync(enOutPath).size / 1024).toFixed(1)} KB)`);
+  console.log(`Wrote ${enOutPath}: ${enLexicon.count} words + ${enLexicon.acceptedCount} accepted (${(fs.statSync(enOutPath).size / 1024).toFixed(1)} KB)`);
 
   console.log("Compiling Turkish lexicon...");
-  const trLexicon = buildTurkishLexicon(masterText, properText, trFreqText, trDicText, trAffText);
+  const trLexicon = buildTurkishLexicon(masterText, properText, trFreqText, trDicText, trAffText, {
+    abbr: zemberekAbbrText,
+    locations: zemberekLocText,
+    person: zemberekPersonText,
+  });
   const trOutPath = path.join(OUT_DIR, "tr.json");
   fs.writeFileSync(trOutPath, JSON.stringify(trLexicon), "utf8");
-  console.log(`Wrote ${trOutPath}: ${trLexicon.rootCount} roots, ${trLexicon.wordCount} surface words (${(fs.statSync(trOutPath).size / 1024).toFixed(1)} KB)`);
+  console.log(`Wrote ${trOutPath}: ${trLexicon.rootCount} roots, ${trLexicon.wordCount} surface words + ${trLexicon.acceptedCount} accepted (${(fs.statSync(trOutPath).size / 1024).toFixed(1)} KB)`);
 
   writeLicenses();
   console.log(`Wrote ${path.join(OUT_DIR, "LICENSES.md")}`);

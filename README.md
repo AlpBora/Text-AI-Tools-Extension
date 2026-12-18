@@ -10,7 +10,11 @@ Works with **any AI provider / model** (bring your own API key or local model) i
 
 ## 1. Browser Extension
 
-1. Clone or download this repository.
+1. Clone this repository (recommended — required for automatic updates via the Mac app):
+   ```bash
+   git clone https://github.com/AlpBora/Text-AI-Tools-Extension.git
+   ```
+   Downloading a ZIP also works, but ZIP installs have no `.git` folder, so they never update automatically and you must re-download the ZIP for new versions.
 2. Open your browser's extensions page (`chrome://extensions` or **Settings → Extensions**) and enable **Developer mode**.
 3. Click **Load unpacked** and select this repository folder.
 4. Click the extension icon → **Settings**:

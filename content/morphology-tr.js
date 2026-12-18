@@ -167,6 +167,7 @@
       parsedRoots,
       foldedRoots,
       rootsByLen: buildRootsByLen(foldedRoots),
+      rootsByFirstAndLen: buildRootsByFirstAndLen(foldedRoots),
       words: trLexicon.words || null,
       validCache: new Map(),
     };
@@ -186,6 +187,21 @@
       bucket.push([fRoot, entries]);
     }
     return byLen;
+  }
+
+  function buildRootsByFirstAndLen(foldedRoots) {
+    const byKey = new Map();
+    for (const [fRoot, entries] of foldedRoots.entries()) {
+      if (!fRoot) continue;
+      const key = `${fRoot[0]}:${fRoot.length}`;
+      let bucket = byKey.get(key);
+      if (!bucket) {
+        bucket = [];
+        byKey.set(key, bucket);
+      }
+      bucket.push([fRoot, entries]);
+    }
+    return byKey;
   }
 
   function makeState(fsmState, surface, lastVowel, pos, flags, rootEntry, suffixes, opts) {
@@ -326,12 +342,12 @@
       // Equative +CA
       add(cChar + v2, "NOM_CASE", v2);
 
-      // Time-word -ki (dün -> dünkü, bugün -> bugünkü, sabah -> sabahki, etc.)
+      // Time-word -ki (dün -> dünkü, bugün -> bugünkü, sabah -> sabahki, an -> anki, zaman -> zamanki, etc.)
       if (st.rootEntry.stem === "dün" || st.rootEntry.stem === "bugün" || st.rootEntry.stem === "öbür") {
         add("kü", "NOM_STEM", "ü", { isPoss3: true });
       } else if (
         st.allowKi ||
-        ["şimdi", "önce", "sonra", "sabah", "akşam", "gece", "yarın", "demin", "karşı", "yukarı", "aşağı", "ileri", "geri", "ora", "bura", "şura"].includes(
+        ["an", "zaman", "şimdi", "önce", "sonra", "sabah", "öğle", "akşam", "gece", "yarın", "demin", "yaz", "kış", "bahar", "güz", "karşı", "yukarı", "aşağı", "ileri", "geri", "ora", "bura", "şura"].includes(
           st.rootEntry.stem
         )
       ) {
@@ -816,7 +832,7 @@
           state: makeState(initState, surface, lastVowel, entry.pos, entry.flags, entry, [], {
             inverseHarmony: Boolean(entry.flags.ih),
             canSoftenStem: allowSoften && !(opts && opts.alreadyModified),
-            needsVowelDrop: Boolean(entry.flags.vd) && !(opts && opts.alreadyModified),
+            needsVowelDrop: entry.pos !== "V" && Boolean(entry.flags.vd) && !(opts && opts.alreadyModified),
             strictExact: !foldedMode,
             hasApostrophe: Boolean(opts && opts.hasApostrophe),
           }),
@@ -1043,12 +1059,21 @@
     return analyses;
   }
 
+  const COPULA_WORDS = new Set([
+    "idi", "idim", "idin", "idik", "idiniz", "idiler",
+    "imiş", "imişim", "imişsin", "imişiz", "imişsiniz", "imişler",
+    "ise", "isem", "isen", "isek", "iseniz", "iseler",
+    "iken",
+  ]);
+
   function isValidWord(word, trLexicon) {
     if (!word || typeof word !== "string") return false;
     const lower = trLower(word.trim());
     if (!lower) return false;
     // Reject non-Turkish alphabet characters
     if (!/^[a-zçğıöşüâîû]+(?:'[a-zçğıöşüâîû]+)?$/.test(lower)) return false;
+
+    if (COPULA_WORDS.has(lower)) return true;
 
     const idx = getLexiconIndex(trLexicon);
     if (idx.validCache.has(lower)) {
@@ -1138,11 +1163,108 @@
     return dp[la][lb];
   }
 
+  function matchEditSuffixPrefix(remFolded, expectedSuffix) {
+    const expFold = trFold(expectedSuffix);
+    const L = expFold.length;
+    if (L < 2) return [];
+    const matches = [];
+    // 1 missing char in input (e.g. "mk" vs "mek", "e" vs "le")
+    if (remFolded.length >= L - 1 && L - 1 >= 1) {
+      const slice = remFolded.slice(0, L - 1);
+      if (damerauLevenshtein(slice, expFold) === 1) {
+        matches.push({ consumed: L - 1, edits: 1, cost: 0.42 });
+      }
+    }
+    // 1 substitution or adjacent transposition
+    if (remFolded.length >= L) {
+      const slice = remFolded.slice(0, L);
+      const d = damerauLevenshtein(slice, expFold);
+      if (d > 0 && d <= 1) {
+        matches.push({ consumed: L, edits: 1, cost: d < 1 ? 0.32 : 0.45 });
+      }
+    }
+    // 1 extra char in input
+    if (remFolded.length >= L + 1) {
+      const slice = remFolded.slice(0, L + 1);
+      if (damerauLevenshtein(slice, expFold) === 1) {
+        matches.push({ consumed: L + 1, edits: 1, cost: 0.45 });
+      }
+    }
+    return matches;
+  }
+
+  function runSuffixRepairFSM(initState, tailFolded, maxSuffixEdits, baseCost, maxTotalCost) {
+    const stack = [{ state: initState, pos: 0, cost: baseCost, editsUsed: 0 }];
+    const visited = new Map();
+    const results = new Map();
+    let steps = 0;
+
+    while (stack.length > 0 && steps < 400) {
+      steps++;
+      const cur = stack.pop();
+      if (cur.cost > maxTotalCost) continue;
+
+      if (cur.pos === tailFolded.length) {
+        if (isAcceptingState(cur.state)) {
+          const cand = cur.state.surface;
+          const prev = results.get(cand);
+          if (!prev || cur.cost < prev.cost) {
+            results.set(cand, {
+              word: cand,
+              cost: cur.cost,
+              editsUsed: cur.editsUsed,
+              suffixCount: cur.state.suffixes.length,
+            });
+          }
+        }
+        continue;
+      }
+
+      const vKey = `${cur.state.fsmState}|${cur.pos}|${cur.editsUsed}|${cur.state.lastVowel}|${cur.state.isPoss3 ? 1 : 0}`;
+      const prevCost = visited.get(vKey);
+      if (prevCost !== undefined && cur.cost >= prevCost) continue;
+      visited.set(vKey, cur.cost);
+
+      const remSlice = tailFolded.slice(cur.pos);
+      const transitions = getTransitions(cur.state);
+      for (let i = 0; i < transitions.length; i++) {
+        const tr = transitions[i];
+        if (!tr.consumedSurface) continue;
+        const fm = matchFuzzySuffixPrefix(remSlice, tr.consumedSurface);
+        if (fm && cur.cost + fm.cost <= maxTotalCost) {
+          stack.push({
+            state: tr.nextState,
+            pos: cur.pos + fm.consumed,
+            cost: cur.cost + fm.cost,
+            editsUsed: cur.editsUsed,
+          });
+        }
+        if (cur.editsUsed < maxSuffixEdits) {
+          const emList = matchEditSuffixPrefix(remSlice, tr.consumedSurface);
+          for (let j = 0; j < emList.length; j++) {
+            const em = emList[j];
+            if (cur.cost + em.cost <= maxTotalCost) {
+              stack.push({
+                state: tr.nextState,
+                pos: cur.pos + em.consumed,
+                cost: cur.cost + em.cost,
+                editsUsed: cur.editsUsed + em.edits,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    return Array.from(results.values());
+  }
+
   function generateInflectedCandidates(word, trLexicon, maxResults = 5, options = {}) {
     if (!word || typeof word !== "string") return [];
     const lower = trLower(word.trim());
     if (!lower) return [];
     const folded = trFold(lower);
+    const hasInputDiacritics = /[çğıöşüâîû]/.test(lower);
     const idx = getLexiconIndex(trLexicon);
 
     const bestByWord = new Map();
@@ -1154,6 +1276,9 @@
         if (meta) {
           if (meta.hasVowelRepair !== undefined) entry.hasVowelRepair = meta.hasVowelRepair;
           if (meta.twoWayHarmonyOnly !== undefined) entry.twoWayHarmonyOnly = meta.twoWayHarmonyOnly;
+          if (meta.stemLen !== undefined) entry.stemLen = meta.stemLen;
+          if (meta.rawDist !== undefined) entry.rawDist = meta.rawDist;
+          if (meta.stemFreq !== undefined) entry.stemFreq = meta.stemFreq;
         }
         bestByWord.set(candWord, entry);
       }
@@ -1201,14 +1326,24 @@
             const rootBonus = isKnownRoot ? 0.12 : 0;
             const unattestedMultiSuffixPenalty = !freq && !isKnownRoot && state.suffixes.length >= 2 ? 0.08 : 0;
             const diacriticDiff = countDiffChars(lower, cand);
-            const reason = cost > 0 ? "morph_repair" : "folded_morph";
+            let vowelDiacriticDiff = 0;
+            if (hasInputDiacritics && lower.length === cand.length) {
+              for (let vi = 0; vi < lower.length; vi++) {
+                if (lower[vi] !== cand[vi] && VOWELS.has(cand[vi]) && trFold(lower[vi]) === trFold(cand[vi])) {
+                  vowelDiacriticDiff++;
+                }
+              }
+            }
+            const heavyVowelShift = hasInputDiacritics && vowelDiacriticDiff >= 2;
+            const diacriticPenalty = heavyVowelShift ? vowelDiacriticDiff * 0.14 : diacriticDiff * 0.015;
+            const reason = cost > 0 || heavyVowelShift ? "morph_repair" : "folded_morph";
             const score = Math.max(
               0.1,
-              1.0 - cost * 0.45 - diacriticDiff * 0.015 + freqBonus + rootBonus - unattestedMultiSuffixPenalty
+              1.0 - cost * 0.45 - diacriticPenalty + freqBonus + rootBonus - unattestedMultiSuffixPenalty
             );
             recordCandidate(cand, state.rootEntry.stem, score, reason, {
-              hasVowelRepair,
-              twoWayHarmonyOnly,
+              hasVowelRepair: hasVowelRepair || heavyVowelShift,
+              twoWayHarmonyOnly: twoWayHarmonyOnly && !heavyVowelShift,
             });
           }
           continue;
@@ -1247,7 +1382,7 @@
       if (!entries || !rem) continue;
 
       for (const entry of entries) {
-        if (entry.flags.vd && VOWELS.has(rem[0])) {
+        if (entry.pos !== "V" && entry.flags.vd && VOWELS.has(rem[0])) {
           // Try re-inflecting from dropped stem
           const droppedSurface = dropLastVowel(entry.stem);
           const st = makeState(
@@ -1330,7 +1465,18 @@
         bitakim: "birtakım",
         birtakim: "birtakım",
         heralde: "herhalde",
+        herkez: "herkes",
         galba: "galiba",
+        fln: "falan",
+        tmm: "tamam",
+        slm: "selam",
+        mrb: "merhaba",
+        nbr: "naber",
+        tsk: "teşekkürler",
+        cnm: "canım",
+        krds: "kardeş",
+        byk: "büyük",
+        kck: "küçük",
         yalnis: "yanlış",
         yanliz: "yalnız",
         noldu: "ne oldu",
@@ -1391,39 +1537,191 @@
             if (!hasVerbPath) continue;
             const freq = idx.words && idx.words[ec.word] ? idx.words[ec.word] : 0;
             const freqBonus = freq ? freq / 800 : 0;
-            recordCandidate(ec.word, analyses[0].stem || ec.stem, 1.08 + freqBonus, "colloquial_repair");
+            const stemPrefixLen = Math.min(lower.length - 1, ec.word.length);
+            const stemDiffs = hasInputDiacritics
+              ? countDiffChars(lower.slice(0, stemPrefixLen), ec.word.slice(0, stemPrefixLen))
+              : 0;
+            if (stemDiffs >= 2) continue;
+            recordCandidate(ec.word, analyses[0].stem || ec.stem, 1.08 + freqBonus - stemDiffs * 0.06, "colloquial_repair");
           }
           break;
+        }
+
+        // Colloquial spoken future tense (-cam/-cem/-can/-cen/-caz/-cez/-cak/-cek -> -acağım/-eceğim/...)
+        const COLLOQUIAL_FUTURE_TAILS = [
+          [/cam$/, "acagim", "a"],
+          [/cem$/, "ecegim", "e"],
+          [/can$/, "acaksin", "a"],
+          [/cen$/, "eceksin", "e"],
+          [/caz$/, "acagiz", "a"],
+          [/cez$/, "ecegiz", "e"],
+          [/caksin$/, "acaksin", "a"],
+          [/ceksin$/, "eceksin", "e"],
+          [/caklar$/, "acaklar", "a"],
+          [/cekler$/, "ecekler", "e"],
+          [/caktim$/, "acaktim", "a"],
+          [/cektim$/, "ecektim", "e"],
+          [/cak$/, "acak", "a"],
+          [/cek$/, "ecek", "e"],
+        ];
+        for (const [tailRe, replacementTail] of COLLOQUIAL_FUTURE_TAILS) {
+          if (!tailRe.test(folded)) continue;
+          const rawStem = folded.replace(tailRe, "");
+          if (rawStem.length < 2) break;
+          const expandedForms = new Set();
+          expandedForms.add(rawStem + replacementTail);
+          // Handle vowel-final verb stems taking buffer -y- (e.g. baslicam -> baslayacagim, beklicem -> bekleyecegim, diycam/diycem -> diyecegim)
+          if (rawStem.endsWith("i") || rawStem.endsWith("u")) {
+            const stripped = rawStem.slice(0, -1);
+            if (stripped.length >= 2) {
+              expandedForms.add(stripped + replacementTail);
+              if (stripped.endsWith("t")) {
+                expandedForms.add(stripped.slice(0, -1) + "d" + replacementTail);
+              }
+            }
+          }
+          // Handle stem-final t -> d softening (e.g. etcem -> edecegim, gitcem -> gidecegim)
+          if (rawStem.endsWith("t")) {
+            expandedForms.add(rawStem.slice(0, -1) + "d" + replacementTail);
+          }
+
+          let matchedFuture = false;
+          for (const expandedFolded of expandedForms) {
+            const candidatePool = [];
+            if (isValidWord(expandedFolded, trLexicon)) {
+              candidatePool.push({ word: expandedFolded, reason: "folded_morph" });
+            }
+            const expandedCands = generateInflectedCandidates(expandedFolded, trLexicon, 4, { foldedOnly: true });
+            for (const ec of expandedCands) {
+              candidatePool.push(ec);
+            }
+            for (const ec of candidatePool) {
+              if (trFold(ec.word) !== expandedFolded) continue;
+              const analyses = runExactFSM(ec.word, idx);
+              const hasFutureVerbPath = analyses.some(
+                (a) => a.pos === "V" || a.suffixes.some((s) => /ac[ae]|ec[ae]|acağ|eceğ/.test(s))
+              );
+              if (!hasFutureVerbPath) continue;
+              const freq = idx.words && idx.words[ec.word] ? idx.words[ec.word] : 0;
+              const freqBonus = freq ? freq / 800 : 0;
+              recordCandidate(ec.word, analyses[0].stem || ec.stem, 1.09 + freqBonus, "colloquial_repair");
+              matchedFuture = true;
+            }
+          }
+          if (matchedFuture) break;
+        }
+
+        // Accidentally joined Turkish 2-word determiner/particle compounds (e.g., "suanki" -> "şu anki", "hergün" -> "her gün", "nezaman" -> "ne zaman", "buarada" -> "bu arada")
+        const hasStrongMorphAlready = Array.from(bestByWord.values()).some(
+          (c) => c.reason === "folded_morph" || c.reason === "folded_root" || c.reason === "colloquial_repair"
+        );
+        if (!hasStrongMorphAlready && folded.length >= 5) {
+          const SPLIT_PREFIXES = [
+            ["hicbir", "hiçbir"],
+            ["baska", "başka"],
+            ["ayni", "aynı"],
+            ["her", "her"],
+            ["bir", "bir"],
+            ["hic", "hiç"],
+            ["pek", "pek"],
+            ["cok", "çok"],
+            ["su", "şu"],
+            ["bu", "bu"],
+            ["ne", "ne"],
+            ["o", "o"],
+          ];
+          const ONE_CHAR_O_ALLOWED = new Set(["zaman", "kadar", "yüzden", "şekilde", "sefer", "arada", "gün", "yerde", "türlü"]);
+          for (const [pFold, pCanon] of SPLIT_PREFIXES) {
+            if (!folded.startsWith(pFold)) continue;
+            const remFold = folded.slice(pFold.length);
+            const remRaw = lower.slice(pFold.length);
+            if (remFold.length < 3) continue;
+
+            let rightWord = null;
+            if (isValidWord(remRaw, trLexicon)) {
+              rightWord = remRaw;
+            } else {
+              const rCands = generateInflectedCandidates(remFold, trLexicon, 3, { foldedOnly: true })
+                .filter((c) => trFold(c.word) === remFold && isValidWord(c.word, trLexicon));
+              if (rCands.length === 1) {
+                rightWord = rCands[0].word;
+              } else if (rCands.length > 1) {
+                const f0 = (idx.words && idx.words[rCands[0].word]) || 0;
+                const f1 = (idx.words && idx.words[rCands[1].word]) || 0;
+                if (f0 >= 250 && f0 - f1 >= 120) {
+                  rightWord = rCands[0].word;
+                }
+              }
+            }
+            if (!rightWord) continue;
+
+            const rightFreq = (idx.words && idx.words[rightWord]) || 0;
+            const isTemporalKi = /(?:ki|kü)$/.test(rightWord) && rightWord.length >= 4;
+            if (pFold === "o" && !isTemporalKi && !ONE_CHAR_O_ALLOWED.has(rightWord)) continue;
+            if (!isTemporalKi && rightFreq < 280) continue;
+
+            recordCandidate(`${pCanon} ${rightWord}`, pCanon, 1.06 + rightFreq / 2000, "colloquial_repair");
+            break;
+          }
         }
       }
     }
 
-    // 2. Stem-typo + Suffix-tail Re-inflection (e.g., "ktaplar" -> "kitaplar", "teşekürler" -> "teşekkürler", "kitpda" -> "kitapta")
-    if (!options.foldedOnly && bestByWord.size < maxResults && lower.length >= 4) {
+    // 1d. Exact-root + 1-edit suffix typo repair (e.g., "garantilemk" -> "garantilemek", "yapıyrum" -> "yapıyorum", "calismya" -> "çalışmaya")
+    if (!options.foldedOnly && bestByWord.size === 0 && lower.length >= 5) {
+      for (const init of initials) {
+        const stemLen = init.state.rootEntry.stem.length;
+        const stemFreq = idx.words && idx.words[init.state.rootEntry.stem] ? idx.words[init.state.rootEntry.stem] : 0;
+        if (stemLen < 3 || init.remainder.length < 2 || stemFreq <= 0) continue;
+        const hits = runSuffixRepairFSM(init.state, init.remainder, 1, 0, 0.75);
+        for (const hit of hits) {
+          if (hit.editsUsed === 0) continue;
+          const freq = idx.words && idx.words[hit.word] ? idx.words[hit.word] : 0;
+          const freqBonus = (freq ? freq / 900 : 0) + (stemFreq ? stemFreq / 2500 : 0);
+          const stemBonus = Math.min(0.12, stemLen * 0.015);
+          const endMatchBonus = hit.word[hit.word.length - 1] === lower[lower.length - 1] ? 0.05 : 0;
+          const score = Math.max(0.1, 0.84 - hit.cost * 0.35 + freqBonus + stemBonus + endMatchBonus);
+          recordCandidate(hit.word, init.state.rootEntry.stem, score, "suffix_typo_repair", {
+            stemLen,
+            rawDist: hit.editsUsed,
+          });
+        }
+      }
+    }
+
+    // 2. Stem-typo + Suffix-tail Re-inflection (e.g., "ktaplar" -> "kitaplar", "teşekürler" -> "teşekkürler", "garantlemek" -> "garantilemek", "garatiemek" -> "garantilemek")
+    if (!options.foldedOnly && bestByWord.size === 0 && lower.length >= 4) {
       const commonTailRegex =
-        /(?:yorum|yorsun|yoruz|yorsunuz|yorlar|yor|acak|ecek|acağım|eceğim|acağız|eceğiz|dım|dim|dum|düm|tım|tim|tum|tüm|lar|ler|ımız|imiz|umuz|ümüz|larım|lerim|ları|leri|da|de|ta|te|dan|den|tan|ten|ya|ye|yı|yi|yu|yü|nın|nin|nun|nün|la|le|yla|yle|lık|lik|luk|lük)$/;
+        /(?:yorum|yorsun|yoruz|yorsunuz|yorlar|yor|acak|ecek|acagim|ecegim|acagiz|ecegiz|lamak|lemek|lanmak|lenmek|lasmak|lesmek|latmak|letmek|mak|mek|mali|meli|missam|mussam|mis|mus|dim|dum|tim|tum|di|du|ti|tu|lar|ler|imiz|umuz|larim|lerim|lari|leri|da|de|ta|te|dan|den|tan|ten|ya|ye|yi|yu|nin|nun|la|le|yla|yle|lik|luk|siz|suz|ci|cu|li|lu|arak|erek|madan|meden|inca|unce|dik|duk|tik|tuk)$/;
       const m = folded.match(commonTailRegex);
       if (m && m.index >= 2) {
         const stemTypo = folded.slice(0, m.index);
         const tailFolded = folded.slice(m.index);
         const nearRoots = [];
-        for (const targetLen of [stemTypo.length, stemTypo.length - 1, stemTypo.length + 1]) {
+        for (const targetLen of [stemTypo.length, stemTypo.length + 1, stemTypo.length - 1]) {
           const bucket = idx.rootsByLen.get(targetLen);
           if (!bucket) continue;
+          let addedForLen = 0;
           for (let i = 0; i < bucket.length; i++) {
             const [fRoot, entries] = bucket[i];
-            if (fRoot[0] !== stemTypo[0] && fRoot[fRoot.length - 1] !== stemTypo[stemTypo.length - 1]) continue;
+            const sameFirst = fRoot[0] === stemTypo[0];
+            if (!sameFirst && fRoot[fRoot.length - 1] !== stemTypo[stemTypo.length - 1]) continue;
             const dist = damerauLevenshtein(stemTypo, fRoot);
             if (dist > 0 && dist <= 1.5) {
-              nearRoots.push({ dist, entries });
-              if (nearRoots.length >= 25) break;
+              const stemFreq = idx.words && idx.words[entries[0].stem] ? idx.words[entries[0].stem] : 0;
+              const effDist = dist + (sameFirst ? 0 : 0.35);
+              nearRoots.push({ dist: effDist, rawDist: Math.ceil(dist), entries, stemFreq });
+              addedForLen++;
+              if (addedForLen >= 40) break;
             }
           }
-          if (nearRoots.length >= 25) break;
         }
-        nearRoots.sort((a, b) => a.dist - b.dist);
+        nearRoots.sort((a, b) => {
+          if (Math.abs(a.dist - b.dist) > 0.05) return a.dist - b.dist;
+          return b.stemFreq - a.stemFreq;
+        });
 
-        for (const nr of nearRoots.slice(0, 8)) {
+        for (const nr of nearRoots.slice(0, 10)) {
           for (const entry of nr.entries) {
             const st = makeState(
               entry.pos === "V" ? "VERB_STEM" : "NOM_STEM",
@@ -1438,23 +1736,95 @@
                 canSoftenStem: canStemSoften(entry.stem, entry.pos, entry.flags),
               }
             );
-            const stack = [{ state: st, pos: 0, cost: nr.dist * 0.35 }];
-            while (stack.length > 0) {
-              const cur = stack.pop();
-              if (cur.pos === tailFolded.length && isAcceptingState(cur.state)) {
-                const cand = cur.state.surface;
-                const freqBonus = idx.words && idx.words[cand] ? idx.words[cand] / 1200 : 0;
-                recordCandidate(cand, entry.stem, Math.max(0.1, 0.8 - cur.cost + freqBonus), "stem_typo_reinflect");
-                continue;
-              }
-              const remSlice = tailFolded.slice(cur.pos);
-              for (const tr of getTransitions(cur.state)) {
-                if (!tr.consumedSurface) continue;
-                const fm = matchFuzzySuffixPrefix(remSlice, tr.consumedSurface);
-                if (fm && cur.cost + fm.cost <= 0.9) {
-                  stack.push({ state: tr.nextState, pos: cur.pos + fm.consumed, cost: cur.cost + fm.cost });
+            const hits = runSuffixRepairFSM(st, tailFolded, 0, nr.dist * 0.35, 0.95);
+            for (const hit of hits) {
+              const freq = idx.words && idx.words[hit.word] ? idx.words[hit.word] : 0;
+              const stemFreq = idx.words && idx.words[entry.stem] ? idx.words[entry.stem] : 0;
+              const freqBonus = (freq ? freq / 1000 : 0) + (stemFreq ? stemFreq / 2000 : 0);
+              const unattestedPenalty = stemFreq === 0 ? 0.14 : 0;
+              const circPenalty = /[âîû]/.test(entry.stem) && !/[âîû]/.test(lower) ? 0.08 : 0;
+              recordCandidate(
+                hit.word,
+                entry.stem,
+                Math.max(0.1, 0.84 - hit.cost * 0.4 + freqBonus - unattestedPenalty - circPenalty),
+                "stem_typo_reinflect",
+                {
+                  stemLen: entry.stem.length,
+                  rawDist: nr.rawDist,
                 }
+              );
+            }
+          }
+        }
+      }
+
+      // 2b. General split fuzzy root + suffix repair when no candidate was found yet (handles multi-suffix & stem+suffix typos like "kulanmissam" -> "kullanmışsam", "garatiemek" -> "garantilemek")
+      if (bestByWord.size === 0 && folded.length >= 6) {
+        const minK = 3;
+        const maxK = Math.min(folded.length - 2, 12);
+        const splitPool = [];
+        for (let k = maxK; k >= minK; k--) {
+          const tailLen = folded.length - k;
+          if (tailLen < 2 || tailLen > 8) continue;
+          const stemTypo = folded.slice(0, k);
+          const tailFolded = folded.slice(k);
+          for (const targetLen of [k + 1, k, k - 1]) {
+            if (targetLen < 3) continue;
+            const bucket = idx.rootsByFirstAndLen.get(`${stemTypo[0]}:${targetLen}`);
+            if (!bucket) continue;
+            for (let i = 0; i < bucket.length; i++) {
+              const [fRoot, entries] = bucket[i];
+              const stemFreq = idx.words && idx.words[entries[0].stem] ? idx.words[entries[0].stem] : 0;
+              if (stemFreq <= 0) continue;
+              const dist = damerauLevenshtein(stemTypo, fRoot);
+              if (dist > 0 && dist <= 1) {
+                splitPool.push({
+                  dist,
+                  entries,
+                  tailFolded,
+                  rootLen: fRoot.length,
+                  rank: fRoot.length * 10 - dist * 12 + stemFreq / 50,
+                });
               }
+            }
+          }
+        }
+        splitPool.sort((a, b) => b.rank - a.rank);
+
+        for (let s = 0; s < Math.min(splitPool.length, 16); s++) {
+          const item = splitPool[s];
+          const allowSuffixEdit = folded.length >= 8 && item.rootLen >= 5 ? 1 : 0;
+          for (const entry of item.entries) {
+            const st = makeState(
+              entry.pos === "V" ? "VERB_STEM" : "NOM_STEM",
+              entry.stem,
+              getLastVowel(entry.stem),
+              entry.pos,
+              entry.flags,
+              entry,
+              [],
+              {
+                inverseHarmony: Boolean(entry.flags.ih),
+                canSoftenStem: canStemSoften(entry.stem, entry.pos, entry.flags),
+              }
+            );
+            const hits = runSuffixRepairFSM(st, item.tailFolded, allowSuffixEdit, item.dist * 0.35, 0.95);
+            for (const hit of hits) {
+              const freq = idx.words && idx.words[hit.word] ? idx.words[hit.word] : 0;
+              const stemFreq = idx.words && idx.words[entry.stem] ? idx.words[entry.stem] : 0;
+              const freqBonus = (freq ? freq / 1000 : 0) + (stemFreq ? stemFreq / 1800 : 0);
+              const rootBonus = Math.min(0.14, item.rootLen * 0.018);
+              const unattestedPenalty = stemFreq === 0 ? 0.25 : 0;
+              const circPenalty = /[âîû]/.test(entry.stem) && !/[âîû]/.test(lower) ? 0.12 : 0;
+              const reason = hit.editsUsed > 0 ? "stem_and_suffix_typo_repair" : "stem_typo_reinflect";
+              const totalEdits = Math.ceil(item.dist) + hit.editsUsed;
+              const base = hit.editsUsed > 0 ? 0.78 : 0.82;
+              const score = Math.max(0.1, base - hit.cost * 0.25 + freqBonus + rootBonus - unattestedPenalty - circPenalty);
+              recordCandidate(hit.word, entry.stem, score, reason, {
+                stemLen: entry.stem.length,
+                rawDist: totalEdits,
+                stemFreq,
+              });
             }
           }
         }
@@ -1479,6 +1849,10 @@
     if (!word || typeof word !== "string") return [{ valid: false }];
     const lower = trLower(word.trim());
     if (!lower) return [{ valid: false }];
+
+    if (COPULA_WORDS.has(lower)) {
+      return [{ valid: true, stem: "i", pos: "V", suffixes: [lower.slice(1)] }];
+    }
 
     const idx = getLexiconIndex(trLexicon);
     const analyses = runExactFSM(lower, idx);
@@ -1669,12 +2043,73 @@
     return Array.from(out.values());
   }
 
+  const QUESTION_PARTICLE_MAP = new Map([
+    ["mi", "base"], ["mı", "base"], ["mu", "base"], ["mü", "base"],
+    ["misin", "sin"], ["mısın", "sin"], ["musun", "sin"], ["müsün", "sin"],
+    ["miyim", "yim"], ["mıyım", "yim"], ["muyum", "yim"], ["müyüm", "yim"],
+    ["miyiz", "yiz"], ["mıyız", "yiz"], ["muyuz", "yiz"], ["müyüz", "yiz"],
+    ["misiniz", "siniz"], ["mısınız", "siniz"], ["musunuz", "siniz"], ["müsünüz", "siniz"],
+    ["midir", "dir"], ["mıdır", "dir"], ["mudur", "dir"],
+    ["miydi", "ydi"], ["mıydı", "ydi"], ["muydu", "ydi"], ["müydü", "ydi"],
+    ["miydim", "ydim"], ["mıydım", "ydim"], ["muydum", "ydim"], ["müydüm", "ydim"],
+    ["miydin", "ydin"], ["mıydın", "ydin"], ["muydun", "ydin"], ["müydün", "ydin"],
+    ["miydik", "ydik"], ["mıydık", "ydik"], ["muyduk", "ydik"], ["müydük", "ydik"],
+    ["miydiniz", "ydiniz"], ["mıydınız", "ydiniz"], ["muydunuz", "ydiniz"], ["müydünüz", "ydiniz"],
+    ["miymiş", "ymis"], ["mıymış", "ymis"], ["muymuş", "ymis"], ["müymüş", "ymis"],
+    ["miyse", "yse"], ["mıysa", "yse"], ["muysa", "yse"], ["müyse", "yse"],
+  ]);
+
+  function buildQuestionParticle(template, v4, v2) {
+    switch (template) {
+      case "base": return `m${v4}`;
+      case "sin": return `m${v4}s${v4}n`;
+      case "yim": return `m${v4}y${v4}m`;
+      case "yiz": return `m${v4}y${v4}z`;
+      case "siniz": return `m${v4}s${v4}n${v4}z`;
+      case "dir": return `m${v4}d${v4}r`;
+      case "ydi": return `m${v4}yd${v4}`;
+      case "ydim": return `m${v4}yd${v4}m`;
+      case "ydin": return `m${v4}yd${v4}n`;
+      case "ydik": return `m${v4}yd${v4}k`;
+      case "ydiniz": return `m${v4}yd${v4}n${v4}z`;
+      case "ymis": return `m${v4}ym${v4}ş`;
+      case "yse": return `m${v4}ys${v2}`;
+      default: return null;
+    }
+  }
+
+  function repairQuestionParticle(word, prevWord, trLexicon) {
+    if (!word || !prevWord || !trLexicon) return null;
+    const low = trLower(String(word).trim());
+    const template = QUESTION_PARTICLE_MAP.get(low);
+    if (!template) return null;
+
+    const rawPrev = String(prevWord).trim();
+    if (!rawPrev || /[.?!,;:\])}"'»]$/.test(rawPrev)) return null;
+    const prevClean = rawPrev.replace(/^[\[({"'«]+/, "");
+    const prevLow = trLower(prevClean);
+    if (!prevLow || prevLow.length < 2 || prevLow === "re") return null;
+    if (!/^[a-zçğıöşüâîû]+(?:'[a-zçğıöşüâîû]+)?$/.test(prevLow)) return null;
+    if (!isValidWord(prevLow, trLexicon)) return null;
+
+    const idx = getLexiconIndex(trLexicon);
+    const rootEntries = idx.parsedRoots.get(prevLow);
+    const inverseHarmony = Boolean(rootEntries && rootEntries.some((e) => e.flags && e.flags.ih));
+    const lastV = getLastVowel(prevLow);
+    const v4 = harmony4(lastV, inverseHarmony);
+    const v2 = harmony2(lastV, inverseHarmony);
+    const expected = buildQuestionParticle(template, v4, v2);
+    if (!expected || expected === low) return null;
+    return { expected };
+  }
+
   const TurkishMorphology = {
     isValidWord,
     analyze,
     generateInflectedCandidates,
     analyzeOrRepairForeignApostrophe,
     repairStandaloneSuffixChain,
+    repairQuestionParticle,
     trLower,
     trFold,
   };

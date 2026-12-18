@@ -199,7 +199,9 @@ export function initPopup() {
       const providerCfg = resolveProviderConfig(provider, customBaseUrl);
       apiBanner.classList.toggle("hidden", !providerCfg.requiresKey || Boolean(apiKey));
       if (translateBtn) {
-        translateBtn.textContent = `${t(lang, "actionTranslate")} (${primaryLanguage} ↔ ${secondaryLanguage})`;
+        translateBtn.textContent = secondaryLanguage
+          ? `${t(lang, "actionTranslate")} (${primaryLanguage} ↔ ${secondaryLanguage})`
+          : `${t(lang, "actionTranslate")} (→ ${primaryLanguage})`;
       }
     } catch {
       // Ignore transient storage errors on popup open

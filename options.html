@@ -55,9 +55,9 @@
     </div>
 
     <div class="card">
-      <label for="model">AI Model (Proofread, Translate, Summarize…)</label>
+      <label for="model" data-i18n="modelLabel">AI Model (Proofread, Translate, Summarize…)</label>
       <input id="model" type="text" list="model-list" placeholder="gemini-3.5-flash-lite" />
-      <label for="ask-model" style="margin-top: 10px;">Ask AI Model (Q&amp;A / Follow-up — optional)</label>
+      <label for="ask-model" style="margin-top: 10px;" data-i18n="askModelLabel">Ask AI Model (Q&amp;A / Follow-up — optional)</label>
       <input id="ask-model" type="text" list="model-list" placeholder="Same as above (e.g. gemini-3.8-flash)" />
       <datalist id="model-list">
         <option value="gemini-3.5-flash-lite"></option>
@@ -75,10 +75,10 @@
     </div>
 
     <div class="card">
-      <label for="primary-language">Primary Language (Spellcheck, Translate &amp; Summarize)</label>
+      <label for="primary-language" data-i18n="primaryLangLabel">Primary Language (Spellcheck, Translate &amp; Summarize)</label>
       <input id="primary-language" type="text" list="language-list" placeholder="Turkish" />
-      <label for="secondary-language" style="margin-top: 10px;">Secondary Language (Bilingual Spellcheck &amp; Translate)</label>
-      <input id="secondary-language" type="text" list="language-list" placeholder="English" />
+      <label for="secondary-language" style="margin-top: 10px;" data-i18n="secondaryLangLabel">Secondary Language (Bilingual Spellcheck &amp; Translate)</label>
+      <input id="secondary-language" type="text" list="language-list" placeholder="None (Disabled)" />
       <datalist id="language-list">
         <option value="Turkish"></option>
         <option value="English"></option>
@@ -94,7 +94,7 @@
         <option value="Korean"></option>
         <option value="Chinese"></option>
       </datalist>
-      <div class="hint">
+      <div class="hint" data-i18n="langHint">
         Type or pick any language. Used for local bilingual spellchecking &amp; language estimation, plus Gemini Translate and Summarize (Primary ↔ Secondary).
       </div>
     </div>
