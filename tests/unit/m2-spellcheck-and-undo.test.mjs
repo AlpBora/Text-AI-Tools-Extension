@@ -1070,5 +1070,108 @@ describe("M5 Regression: Bilingual Context, Non-Latin Script Guard & Transpositi
     assert.equal(res.valid, true);
     assert.equal(res.decision, "valid");
   });
+
+  it("ranks Turkish 1-edit+diacritic 'secnegi' -> 'seçeneği' #1 ahead of distant phonetic matches", () => {
+    const res = SpellcheckEngine.checkWord({
+      word: "secnegi",
+      contextTokens: ["bu"],
+      primaryLang: "Turkish",
+      secondaryLang: "English",
+      lexiconsByLang: LEXICONS,
+      autoCorrectEnabled: true,
+    });
+    assert.equal(res.valid, false);
+    assert.ok(res.candidates.length > 0);
+    assert.equal(res.candidates[0].word, "seçeneği");
+  });
+
+  it("resolves 'menu' by Auto context (TR -> menü, EN -> valid) and respects TR/EN locks without touching valid EN words in TR sentences", () => {
+    const trCtxMenu = SpellcheckEngine.checkWord({
+      word: "menu",
+      contextTokens: ["bugün", "restoranda"],
+      primaryLang: "Turkish",
+      secondaryLang: "English",
+      lexiconsByLang: LEXICONS,
+      autoCorrectEnabled: true,
+    });
+    assert.equal(trCtxMenu.decision, "auto_correct");
+    assert.equal(trCtxMenu.replacement, "menü");
+
+    const trCtxUpdate = SpellcheckEngine.checkWord({
+      word: "update",
+      contextTokens: ["bugün", "yeni"],
+      primaryLang: "Turkish",
+      secondaryLang: "English",
+      lexiconsByLang: LEXICONS,
+      autoCorrectEnabled: true,
+    });
+    assert.equal(trCtxUpdate.valid, true);
+    assert.equal(trCtxUpdate.detectedLang, "en");
+
+    const enCtxMenu = SpellcheckEngine.checkWord({
+      word: "menu",
+      contextTokens: ["open", "the"],
+      primaryLang: "Turkish",
+      secondaryLang: "English",
+      lexiconsByLang: LEXICONS,
+      autoCorrectEnabled: true,
+    });
+    assert.equal(enCtxMenu.valid, true);
+    assert.equal(enCtxMenu.detectedLang, "en");
+
+    const trLockMenu = SpellcheckEngine.checkWord({
+      word: "menu",
+      contextTokens: [],
+      primaryLang: "Turkish",
+      secondaryLang: "",
+      lexiconsByLang: LEXICONS,
+      autoCorrectEnabled: true,
+    });
+    assert.equal(trLockMenu.decision, "auto_correct");
+    assert.equal(trLockMenu.replacement, "menü");
+
+    const enLockMenu = SpellcheckEngine.checkWord({
+      word: "menu",
+      contextTokens: [],
+      primaryLang: "English",
+      secondaryLang: "",
+      lexiconsByLang: LEXICONS,
+      autoCorrectEnabled: true,
+    });
+    assert.equal(enLockMenu.valid, true);
+    assert.equal(enLockMenu.detectedLang, "en");
+  });
+
+  it("handles un-apostrophized English stem + Turkish suffixes (tokenlarina -> tokenlarına, promptlarim -> promptlarım, commitleri -> valid)", () => {
+    for (const [word, expected] of [
+      ["tokenlarina", "tokenlarına"],
+      ["promptlarim", "promptlarım"],
+      ["buglarin", "bugların"],
+    ]) {
+      const res = SpellcheckEngine.checkWord({
+        word,
+        contextTokens: ["modelleri"],
+        primaryLang: "Turkish",
+        secondaryLang: "English",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+      });
+      assert.equal(res.decision, "auto_correct", `Expected auto_correct for ${word}`);
+      assert.equal(res.replacement, expected);
+    }
+
+    for (const validWord of ["tokenlarına", "commitleri", "screenleri"]) {
+      const res = SpellcheckEngine.checkWord({
+        word: validWord,
+        contextTokens: ["modelleri"],
+        primaryLang: "Turkish",
+        secondaryLang: "English",
+        lexiconsByLang: LEXICONS,
+        autoCorrectEnabled: true,
+      });
+      assert.equal(res.valid, true, `Expected valid for ${validWord}`);
+      assert.equal(res.decision, "valid");
+    }
+  });
 });
 

@@ -758,4 +758,48 @@ describe("M3 background.js service worker handlers", () => {
     assert.ok(mock.calls.sendMessage.every((c) => c.options?.frameId === 9));
     assert.equal(mock.calls.sendMessage.at(-1).message.type, "applyResult");
   });
+
+  it("removes 2.5 models, sets gemini-4-hydrogen as Ask AI default, and falls back down ordered models on 429", async () => {
+    const actionsMod = await import("../../shared/actions.js");
+    const geminiModels = actionsMod.AI_PROVIDERS.gemini.models;
+    assert.ok(!geminiModels.some((m) => m.includes("2.5")));
+    assert.equal(geminiModels[0], "gemini-4-hydrogen");
+    assert.equal(actionsMod.AI_PROVIDERS.gemini.defaultAskModel, "gemini-4-hydrogen");
+
+    const origFetch = globalThis.fetch;
+    const hitModels = [];
+    globalThis.fetch = async (url) => {
+      const m = /\/models\/([^:]+):generateContent/.exec(String(url));
+      const modelId = m ? decodeURIComponent(m[1]) : "";
+      hitModels.push(modelId);
+      if (modelId === "gemini-4-hydrogen") {
+        return { ok: false, status: 429, async text() { return "quota exhausted"; } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { candidates: [{ content: { parts: [{ text: "fallback ok" }] } }] };
+        }
+      };
+    };
+    try {
+      const out = await actionsMod.callAI({
+        apiKey: "AIzaSyTestFallback123456",
+        model: "gemini-4-hydrogen",
+        actionId: "fix",
+        text: "Merhaba dunya",
+        retryBaseDelayMs: 0
+      });
+      assert.equal(out, "fallback ok");
+      assert.deepEqual(hitModels, [
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash"
+      ]);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

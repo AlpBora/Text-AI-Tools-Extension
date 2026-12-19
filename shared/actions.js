@@ -7,15 +7,14 @@ export const AI_PROVIDERS = {
     id: "gemini",
     label: "Google Gemini",
     defaultModel: "gemini-3.5-flash-lite",
-    defaultAskModel: "gemini-3.8-flash",
+    defaultAskModel: "gemini-4-hydrogen",
     models: [
-      "gemini-3.5-flash-lite",
-      "gemini-3.1-flash-lite",
+      "gemini-4-hydrogen",
       "gemini-3.8-flash",
       "gemini-3.6-flash",
       "gemini-3-flash",
-      "gemini-2.5-flash-lite",
-      "gemini-2.5-flash",
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
       "gemini-flash-lite-latest"
     ],
     baseUrl: "https://generativelanguage.googleapis.com/v1beta",
@@ -296,34 +295,23 @@ function parseStructuredJson(rawText, providerLabel = "AI provider") {
   }
 }
 
-async function requestAI({
-  provider = DEFAULT_PROVIDER,
-  customBaseUrl = "",
-  apiKey,
-  model,
+function shouldFallbackToNextModel(err) {
+  if (!err) return false;
+  const status = err.status;
+  return status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+async function requestSingleModel({
+  providerCfg,
+  cleanKey,
+  resolvedModel,
   systemPrompt,
   userText,
-  generationConfig = null,
-  jsonMode = false,
-  retryBaseDelayMs = 2000
+  generationConfig,
+  jsonMode,
+  retryBaseDelayMs,
+  maxAttempts = 3
 }) {
-  const providerCfg = resolveProviderConfig(provider, customBaseUrl);
-  const cleanKey = (apiKey || "").trim();
-  if (providerCfg.requiresKey && !cleanKey) {
-    throw new GeminiRequestError(`${providerCfg.label} API key is not configured.`, { retryable: false });
-  }
-  if (!userText || !String(userText).trim()) {
-    throw new GeminiRequestError("Select or enter some text first.", { retryable: false });
-  }
-  if (
-    cleanKey &&
-    (String(userText).trim() === cleanKey ||
-      (cleanKey.length >= 12 && String(userText).includes(cleanKey)))
-  ) {
-    throw new GeminiRequestError("API key detected in text; aborted for safety.", { retryable: false });
-  }
-
-  const resolvedModel = (model || providerCfg.defaultModel).trim() || providerCfg.defaultModel;
   const isGemini = providerCfg.id === "gemini";
   const isAnthropic = providerCfg.id === "anthropic";
 
@@ -377,7 +365,7 @@ async function requestAI({
 
   let body = JSON.stringify(payload);
   let lastError = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 90000);
     try {
@@ -396,7 +384,7 @@ async function requestAI({
           continue;
         }
         const isRetryable = RETRYABLE_HTTP_STATUSES.has(res.status);
-        if (isRetryable && attempt < 2) {
+        if (isRetryable && attempt < maxAttempts - 1) {
           if (retryBaseDelayMs > 0) {
             await sleep(retryBaseDelayMs * (attempt + 1));
           }
@@ -438,7 +426,7 @@ async function requestAI({
       return output;
     } catch (err) {
       lastError = err;
-      if (err?.retryable === false || attempt === 2) {
+      if (err?.retryable === false || attempt === maxAttempts - 1) {
         throw lastError;
       }
       if (retryBaseDelayMs > 0) {
@@ -446,6 +434,64 @@ async function requestAI({
       }
     } finally {
       clearTimeout(timeoutId);
+    }
+  }
+  throw lastError || new Error("AI API request failed.");
+}
+
+async function requestAI({
+  provider = DEFAULT_PROVIDER,
+  customBaseUrl = "",
+  apiKey,
+  model,
+  systemPrompt,
+  userText,
+  generationConfig = null,
+  jsonMode = false,
+  retryBaseDelayMs = 2000
+}) {
+  const providerCfg = resolveProviderConfig(provider, customBaseUrl);
+  const cleanKey = (apiKey || "").trim();
+  if (providerCfg.requiresKey && !cleanKey) {
+    throw new GeminiRequestError(`${providerCfg.label} API key is not configured.`, { retryable: false });
+  }
+  if (!userText || !String(userText).trim()) {
+    throw new GeminiRequestError("Select or enter some text first.", { retryable: false });
+  }
+  if (
+    cleanKey &&
+    (String(userText).trim() === cleanKey ||
+      (cleanKey.length >= 12 && String(userText).includes(cleanKey)))
+  ) {
+    throw new GeminiRequestError("API key detected in text; aborted for safety.", { retryable: false });
+  }
+
+  const resolvedModel = (model || providerCfg.defaultModel).trim() || providerCfg.defaultModel;
+  const fallbackChain = [
+    resolvedModel,
+    ...(Array.isArray(providerCfg.models) ? providerCfg.models.filter((m) => m && m !== resolvedModel) : [])
+  ];
+
+  let lastError = null;
+  for (let i = 0; i < fallbackChain.length; i++) {
+    const candidateModel = fallbackChain[i];
+    try {
+      return await requestSingleModel({
+        providerCfg,
+        cleanKey,
+        resolvedModel: candidateModel,
+        systemPrompt,
+        userText,
+        generationConfig,
+        jsonMode,
+        retryBaseDelayMs,
+        maxAttempts: i === 0 ? 3 : 1
+      });
+    } catch (err) {
+      lastError = err;
+      if (!shouldFallbackToNextModel(err) || i === fallbackChain.length - 1) {
+        throw err;
+      }
     }
   }
   throw lastError || new Error("AI API request failed.");

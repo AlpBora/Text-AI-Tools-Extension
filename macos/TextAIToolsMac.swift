@@ -456,11 +456,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var worker: WorkerBridge!
     private var eventTap: CFMachPort?
 
+    private enum LanguageLockMode: String {
+        case auto = "auto"
+        case primary = "primary"
+        case secondary = "secondary"
+
+        static func fromStored(_ raw: String?) -> LanguageLockMode {
+            switch raw {
+            case "tr", "primary": return .primary
+            case "en", "secondary": return .secondary
+            default: return .auto
+            }
+        }
+    }
+
     private var autoCorrectEnabled = true
     private var skipBrowsers = true
     private var wordBuffer = ""
     private var contextTokens: [String] = []
+    private var recentDetectedLangs: [String] = []
     private var lastAppBundleId = ""
+    private var configuredPrimaryLang = "Turkish"
+    private var configuredSecondaryLang = "English"
+    private var languageLockMode: LanguageLockMode = {
+        LanguageLockMode.fromStored(UserDefaults.standard.string(forKey: "languageLockMode"))
+    }()
+    private var languageLockMenuItem: NSMenuItem?
+    private var langModeItems: [LanguageLockMode: NSMenuItem] = [:]
+    private var fnControlLatch = false
 
     private struct UndoRecord {
         let originalWord: String
@@ -510,8 +533,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var selectionIconMonitor: Any?
     private var selectionIconPanel: NSPanel?
     private var selectionIconHideWork: DispatchWorkItem?
+    private struct UncertainState {
+        let originalWord: String
+        let boundaryChar: String
+        let candidates: [String]
+        let targetApp: NSRunningApplication?
+        let appName: String
+        let isSelectionMode: Bool
+        var selectedIndex: Int = 0
+    }
     private var uncertainPanel: NSPanel?
     private var uncertainHideWork: DispatchWorkItem?
+    private var uncertainState: UncertainState?
+    private var uncertainButtons: [GlassActionButton] = []
+    private var uncertainTabBadge: NSTextField?
     private var manualAXEnabledPids = Set<pid_t>()
     private var mouseDownPoint: NSPoint = .zero
     private var selectionIconEnabled: Bool = {
@@ -540,6 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ?? FileManager.default.currentDirectoryPath
         self.rootDir = rootDir
         worker = WorkerBridge(rootDir: rootDir)
+        syncConfiguredLanguagesFromWorker()
 
         setupMenuBar()
         loadSavedHotkey()
@@ -581,6 +617,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
             guard let self = self else { return }
             self.wordBuffer = ""
+            self.contextTokens = []
+            self.recentDetectedLangs = []
             self.lastUndo = nil
             if event.type == .leftMouseDown { self.mouseDownPoint = NSEvent.mouseLocation }
             DispatchQueue.main.async {
@@ -613,13 +651,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let clickCount = event.clickCount
             let upPoint = NSEvent.mouseLocation
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                self?.evaluateSelectionIcon(clickCount: clickCount, upPoint: upPoint)
+                guard let self = self else { return }
+                if clickCount >= 2, self.evaluateDoubleClickUncertain(upPoint: upPoint) {
+                    return
+                }
+                self.evaluateSelectionIcon(clickCount: clickCount, upPoint: upPoint)
             }
         }
     }
 
-    /// true = text selected, false = nothing selected, nil = app does not expose selection via AX.
-    private func focusedSelectedTextState() -> Bool? {
+    /// Returns selected text via AX, or nil if unavailable.
+    private func focusedSelectedText() -> String? {
+        enableManualAXIfNeeded(for: NSWorkspace.shared.frontmostApplication)
         let sys = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(sys, 0.05)
         var focusedRef: CFTypeRef?
@@ -628,9 +671,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let axEl = focused as! AXUIElement
         AXUIElementSetMessagingTimeout(axEl, 0.05)
         var textRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(axEl, kAXSelectedTextAttribute as CFString, &textRef) == .success else { return nil }
-        let text = (textRef as? String) ?? ""
+        if AXUIElementCopyAttributeValue(axEl, kAXSelectedTextAttribute as CFString, &textRef) == .success,
+           let direct = textRef as? String, !direct.isEmpty {
+            return direct
+        }
+        // Fallback: some apps expose selected range + stringForRange instead of kAXSelectedTextAttribute.
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axEl, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeVal = rangeRef {
+            var cfRange = CFRange(location: 0, length: 0)
+            if AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange),
+               cfRange.length > 0, cfRange.length <= 64 {
+                var strRef: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(
+                    axEl,
+                    kAXStringForRangeParameterizedAttribute as CFString,
+                    rangeVal,
+                    &strRef
+                ) == .success, let s = strRef as? String, !s.isEmpty {
+                    return s
+                }
+            }
+        }
+        return textRef as? String
+    }
+
+    /// true = text selected, false = nothing selected, nil = app does not expose selection via AX.
+    private func focusedSelectedTextState() -> Bool? {
+        guard let text = focusedSelectedText() else { return nil }
         return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @discardableResult
+    private func evaluateDoubleClickUncertain(upPoint: NSPoint) -> Bool {
+        guard uncertainSuggestionsEnabled, !isRecordingHotkey else { return false }
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let bundle = frontApp?.bundleIdentifier ?? ""
+        if bundle == Bundle.main.bundleIdentifier
+            || ignoredTerminals.contains(bundle)
+            || (skipBrowsers && browserBundleIds.contains(bundle)) {
+            return false
+        }
+        guard let rawSel = focusedSelectedText() else { return false }
+        let word = rawSel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard word.count >= 2,
+              word.count <= 48,
+              word.range(of: "^[\\p{L}\\p{N}'\\u2019-]+$", options: .regularExpression) != nil else {
+            return false
+        }
+        let appName = bundle.isEmpty ? "macos" : bundle
+        guard let resp = worker.sendSync(checkWordPayload(word: word, appName: appName), timeoutMs: 80),
+              let decision = resp["decision"] as? String,
+              decision == "uncertain" || decision == "auto_correct" else {
+            return false
+        }
+        let cands = extractCandidateWords(from: resp, excluding: word)
+        guard !cands.isEmpty else { return false }
+        hideSelectionIcon()
+        let anchor = getFocusedSelectionScreenRect() ?? NSRect(x: upPoint.x, y: upPoint.y, width: 1, height: 18)
+        showUncertainPanel(
+            originalWord: word,
+            boundaryChar: "",
+            candidates: cands,
+            isSelectionMode: true,
+            targetApp: frontApp,
+            appName: appName,
+            anchorRect: anchor
+        )
+        return true
+    }
+
+    private func extractCandidateWords(from resp: [String: Any], excluding originalWord: String) -> [String] {
+        var seen = Set<String>([originalWord])
+        var result: [String] = []
+        if let rep = resp["replacement"] as? String, !rep.isEmpty, seen.insert(rep).inserted {
+            result.append(rep)
+        }
+        if let rawCands = resp["candidates"] as? [[String: Any]] {
+            for item in rawCands {
+                guard let w = item["word"] as? String, !w.isEmpty, seen.insert(w).inserted else { continue }
+                result.append(w)
+                if result.count >= 3 { break }
+            }
+        }
+        return Array(result.prefix(3))
     }
 
     private func evaluateSelectionIcon(clickCount: Int, upPoint: NSPoint, viaSelectAll: Bool = false) {
@@ -699,46 +823,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         selectionIconPanel = nil
     }
 
-    // MARK: - Uncertain Word Suggestions Popover
+    // MARK: - Uncertain Word Suggestions Horizontal Bar
 
     private func showUncertainPanel(
         originalWord: String,
         boundaryChar: String,
         candidates: [String],
+        isSelectionMode: Bool,
         targetApp: NSRunningApplication?,
         appName: String,
         anchorRect: NSRect?
     ) {
         hideUncertainPanel()
-        guard !candidates.isEmpty else { return }
         let items = Array(candidates.prefix(3))
-        let width: CGFloat = 158
-        let headerH: CGFloat = 22
-        let rowH: CGFloat = 22
-        let gap: CGFloat = 3
-        let footerH: CGFloat = 20
-        let height = headerH + CGFloat(items.count) * (rowH + gap) + footerH + 8
+        guard !items.isEmpty else { return }
+
+        let state = UncertainState(
+            originalWord: originalWord,
+            boundaryChar: boundaryChar,
+            candidates: items,
+            targetApp: targetApp,
+            appName: appName,
+            isSelectionMode: isSelectionMode
+        )
+        uncertainState = state
+
+        let barH: CGFloat = 30
+        let btnH: CGFloat = 22
+        let padX: CGFloat = 5
+        let gap: CGFloat = 4
+        let primaryFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let secondaryFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        let tabBadgeW: CGFloat = 24
+        let tabGap: CGFloat = 6
+
+        var itemWidths: [CGFloat] = []
+        for (idx, cand) in items.enumerated() {
+            let f = (idx == 0) ? primaryFont : secondaryFont
+            let tw = ceil((cand as NSString).size(withAttributes: [.font: f]).width)
+            if idx == 0 {
+                itemWidths.append(max(52, tw + 12 + tabGap + tabBadgeW + 6))
+            } else {
+                itemWidths.append(max(36, tw + 14))
+            }
+        }
+        let width = padX * 2 + itemWidths.reduce(0, +) + CGFloat(max(0, items.count - 1)) * gap
 
         var origin: NSPoint
         if let r = anchorRect {
-            origin = NSPoint(x: r.maxX + 4, y: r.minY - height - 4)
+            // Default directly below the word/caret; auto-flip above if bottom space is insufficient.
+            origin = NSPoint(x: r.minX, y: r.minY - barH - 5)
         } else {
             let mouse = NSEvent.mouseLocation
-            origin = NSPoint(x: mouse.x + 12, y: mouse.y - height - 10)
+            origin = NSPoint(x: mouse.x, y: mouse.y - barH - 8)
         }
         let refPoint = anchorRect?.origin ?? NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(refPoint) }) ?? NSScreen.main
         if let vf = screen?.visibleFrame {
             origin.x = max(vf.minX + 6, min(vf.maxX - width - 6, origin.x))
             if origin.y < vf.minY + 6, let r = anchorRect {
-                origin.y = r.maxY + 4
+                origin.y = r.maxY + 5
             }
-            origin.y = max(vf.minY + 6, min(vf.maxY - height - 6, origin.y))
+            origin.y = max(vf.minY + 6, min(vf.maxY - barH - 6, origin.y))
         }
 
         // Non-activating panel so typing/popovers in the frontmost app are never disturbed.
         let panel = SelectionIconPanel(
-            contentRect: NSRect(x: origin.x, y: origin.y, width: width, height: height),
+            contentRect: NSRect(x: origin.x, y: origin.y, width: width, height: barH),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -750,73 +901,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
 
-        let glass = LiquidGlassContainer(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let glass = LiquidGlassContainer(frame: NSRect(x: 0, y: 0, width: width, height: barH))
         glass.autoresizingMask = [.width, .height]
+        glass.layer?.cornerRadius = 10
 
-        let titleLbl = NSTextField(labelWithString: "“\(originalWord)” ?")
-        titleLbl.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
-        titleLbl.textColor = NSColor.white.withAlphaComponent(0.85)
-        titleLbl.lineBreakMode = .byTruncatingTail
-        titleLbl.frame = NSRect(x: 8, y: height - 18, width: width - 30, height: 14)
-        glass.addSubview(titleLbl)
-
-        let closeBtn = NSButton(title: "×", target: nil, action: nil)
-        closeBtn.isBordered = false
-        closeBtn.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.72)
-        closeBtn.frame = NSRect(x: width - 22, y: height - 20, width: 16, height: 16)
-        closeBtn.target = ActionTarget.shared
-        closeBtn.action = #selector(ActionTarget.handleClick(_:))
-        ActionTarget.shared.register(button: closeBtn) { [weak self] in
-            self?.hideUncertainPanel()
-        }
-        glass.addSubview(closeBtn)
-
-        var curY = height - headerH - rowH
+        var buttons: [GlassActionButton] = []
+        var curX = padX
         for (idx, cand) in items.enumerated() {
-            let btn = GlassActionButton(frame: NSRect(x: 6, y: curY, width: width - 12, height: rowH))
-            btn.title = "  \(cand)"
-            btn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            let w = itemWidths[idx]
+            let btn = GlassActionButton(frame: NSRect(x: curX, y: (barH - btnH) / 2, width: w, height: btnH))
+            btn.layer?.cornerRadius = 7
             btn.isPrimaryGlass = (idx == 0)
+            btn.font = (idx == 0) ? primaryFont : secondaryFont
+            btn.alignment = (idx == 0) ? .left : .center
+            btn.title = (idx == 0) ? "  \(cand)" : cand
             btn.target = ActionTarget.shared
             btn.action = #selector(ActionTarget.handleClick(_:))
             ActionTarget.shared.register(button: btn) { [weak self] in
-                guard let self = self else { return }
-                self.hideUncertainPanel()
-                if let app = targetApp, NSWorkspace.shared.frontmostApplication?.bundleIdentifier != app.bundleIdentifier {
-                    app.activate(options: [.activateIgnoringOtherApps])
-                }
-                self.replaceWordSmart(
-                    original: originalWord + boundaryChar,
-                    with: cand + boundaryChar,
-                    allowOptionWordDelete: false
-                )
-                self.worker.sendAsync([
-                    "type": "recordAccept",
-                    "originalWord": originalWord,
-                    "chosenWord": cand,
-                    "appName": appName
-                ]) { _ in }
+                self?.applyUncertainCandidate(cand, state: state)
             }
             glass.addSubview(btn)
-            curY -= (rowH + gap)
+            buttons.append(btn)
+            curX += w + gap
         }
 
-        let ignoreBtn = GlassActionButton(frame: NSRect(x: 6, y: 6, width: width - 12, height: footerH))
-        ignoreBtn.title = "  " + AppL10n.s("Ignore", "Yoksay")
-        ignoreBtn.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-        ignoreBtn.target = ActionTarget.shared
-        ignoreBtn.action = #selector(ActionTarget.handleClick(_:))
-        ActionTarget.shared.register(button: ignoreBtn) { [weak self] in
-            guard let self = self else { return }
-            self.hideUncertainPanel()
-            self.worker.sendAsync([
-                "type": "recordUndo",
-                "originalWord": originalWord,
-                "correctedWord": ""
-            ]) { _ in }
+        let badge = NSTextField(labelWithString: "Tab")
+        badge.font = NSFont.systemFont(ofSize: 9, weight: .semibold)
+        badge.textColor = NSColor.white.withAlphaComponent(0.78)
+        badge.alignment = .center
+        badge.wantsLayer = true
+        badge.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        badge.layer?.cornerRadius = 4
+        if let firstBtn = buttons.first {
+            badge.frame = NSRect(x: firstBtn.frame.width - tabBadgeW - 4, y: (btnH - 14) / 2, width: tabBadgeW, height: 14)
+            firstBtn.addSubview(badge)
         }
-        glass.addSubview(ignoreBtn)
+        uncertainButtons = buttons
+        uncertainTabBadge = badge
 
         panel.contentView = glass
         panel.orderFrontRegardless()
@@ -824,12 +945,126 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let work = DispatchWorkItem { [weak self] in self?.hideUncertainPanel() }
         uncertainHideWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
+    }
+
+    private func moveUncertainSelection(delta: Int) {
+        guard var state = uncertainState, !state.candidates.isEmpty, let panel = uncertainPanel else { return }
+        let count = state.candidates.count
+        let nextIdx = ((state.selectedIndex + delta) % count + count) % count
+        state.selectedIndex = nextIdx
+        uncertainState = state
+
+        let barH: CGFloat = 30
+        let btnH: CGFloat = 22
+        let padX: CGFloat = 5
+        let gap: CGFloat = 4
+        let tabBadgeW: CGFloat = 24
+        let tabGap: CGFloat = 6
+        let primaryFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let secondaryFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+
+        var curX = padX
+        for (idx, btn) in uncertainButtons.enumerated() where idx < count {
+            let cand = state.candidates[idx]
+            let isSel = (idx == nextIdx)
+            let f = isSel ? primaryFont : secondaryFont
+            let tw = ceil((cand as NSString).size(withAttributes: [.font: f]).width)
+            let w = isSel ? max(52, tw + 12 + tabGap + tabBadgeW + 6) : max(36, tw + 14)
+            btn.isPrimaryGlass = isSel
+            btn.font = f
+            btn.alignment = isSel ? .left : .center
+            btn.title = isSel ? "  \(cand)" : cand
+            btn.frame = NSRect(x: curX, y: (barH - btnH) / 2, width: w, height: btnH)
+            if isSel, let badge = uncertainTabBadge {
+                badge.removeFromSuperview()
+                badge.frame = NSRect(x: w - tabBadgeW - 4, y: (btnH - 14) / 2, width: tabBadgeW, height: 14)
+                btn.addSubview(badge)
+            }
+            curX += w + gap
+        }
+        let totalW = curX - gap + padX
+        var frame = panel.frame
+        frame.size.width = totalW
+        panel.setFrame(frame, display: true)
+
+        // Reset auto-hide timer on navigation
+        uncertainHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.hideUncertainPanel() }
+        uncertainHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
+    }
+
+    private func applyUncertainCandidate(_ chosen: String, state: UncertainState) {
+        hideUncertainPanel()
+        if let app = state.targetApp, NSWorkspace.shared.frontmostApplication?.bundleIdentifier != app.bundleIdentifier {
+            app.activate(options: [.activateIgnoringOtherApps])
+        }
+        if state.isSelectionMode {
+            postUnicodeString(chosen)
+        } else {
+            replaceWordSmart(
+                original: state.originalWord + state.boundaryChar,
+                with: chosen + state.boundaryChar,
+                allowOptionWordDelete: false
+            )
+        }
+        wordBuffer = ""
+        lastUndo = nil
+        pushContextToken(chosen)
+        worker.sendAsync([
+            "type": "recordAccept",
+            "originalWord": state.originalWord,
+            "chosenWord": chosen,
+            "appName": state.appName
+        ]) { _ in }
+    }
+
+    private func refreshUncertainFromCaret(appName: String) {
+        guard let state = uncertainState, !state.isSelectionMode else {
+            hideUncertainPanel()
+            return
+        }
+        guard let word = focusedWordBeforeCaret(), word.count >= 2 else {
+            hideUncertainPanel()
+            return
+        }
+        wordBuffer = word
+        guard let resp = worker.sendSync(checkWordPayload(word: word, appName: appName), timeoutMs: 80),
+              let decision = resp["decision"] as? String else {
+            hideUncertainPanel()
+            return
+        }
+        if decision == "valid" {
+            hideUncertainPanel()
+            return
+        }
+        if decision == "uncertain" || decision == "auto_correct" {
+            let cands = extractCandidateWords(from: resp, excluding: word)
+            if cands.isEmpty {
+                hideUncertainPanel()
+            } else {
+                showUncertainPanel(
+                    originalWord: word,
+                    boundaryChar: "",
+                    candidates: cands,
+                    isSelectionMode: false,
+                    targetApp: state.targetApp ?? NSWorkspace.shared.frontmostApplication,
+                    appName: appName,
+                    anchorRect: getFocusedSelectionScreenRect() ?? getFocusedElementFrameRect()
+                )
+            }
+        } else {
+            hideUncertainPanel()
+        }
     }
 
     private func hideUncertainPanel() {
         uncertainHideWork?.cancel()
         uncertainHideWork = nil
+        uncertainState = nil
+        uncertainButtons = []
+        uncertainTabBadge = nil
         uncertainPanel?.close()
         uncertainPanel = nil
     }
@@ -885,6 +1120,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleItem.state = .on
         menu.addItem(toggleItem)
 
+        let lockParent = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        let lockSub = NSMenu()
+        let autoItem = NSMenuItem(title: "Auto", action: #selector(selectLanguageLock(_:)), keyEquivalent: "")
+        autoItem.representedObject = LanguageLockMode.auto.rawValue
+        let primaryItem = NSMenuItem(title: configuredPrimaryLang, action: #selector(selectLanguageLock(_:)), keyEquivalent: "")
+        primaryItem.representedObject = LanguageLockMode.primary.rawValue
+        let secondaryItem = NSMenuItem(title: configuredSecondaryLang, action: #selector(selectLanguageLock(_:)), keyEquivalent: "")
+        secondaryItem.representedObject = LanguageLockMode.secondary.rawValue
+        for item in [autoItem, primaryItem, secondaryItem] {
+            item.target = self
+            lockSub.addItem(item)
+        }
+        lockSub.addItem(NSMenuItem.separator())
+        let cycleItem = NSMenuItem(title: AppL10n.s("Cycle Mode (Fn + Control)", "Mod Değiştir (Fn + Control)"), action: #selector(cycleLanguageLockAction), keyEquivalent: "")
+        cycleItem.target = self
+        lockSub.addItem(cycleItem)
+        lockParent.submenu = lockSub
+        menu.addItem(lockParent)
+        languageLockMenuItem = lockParent
+        langModeItems = [.auto: autoItem, .primary: primaryItem, .secondary: secondaryItem]
+        updateLanguageLockUI()
+
         menu.addItem(NSMenuItem.separator())
         menu.addItem(NSMenuItem(title: AppL10n.s("Settings…", "Ayarlar…"), action: #selector(openSettingsWindow), keyEquivalent: ","))
         menu.addItem(NSMenuItem.separator())
@@ -911,13 +1168,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let providers: [(id: String, label: String, models: [String])] = [
             ("gemini", "Google Gemini", [
-                "gemini-3.5-flash-lite",
-                "gemini-3.1-flash-lite",
+                "gemini-4-hydrogen",
                 "gemini-3.8-flash",
                 "gemini-3.6-flash",
                 "gemini-3-flash",
-                "gemini-2.5-flash-lite",
-                "gemini-2.5-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
                 "gemini-flash-lite-latest"
             ]),
             ("openai", "OpenAI", ["gpt-4.1-mini", "gpt-4.1-nano", "gpt-4.1", "gpt-4o-mini", "o4-mini"]),
@@ -1035,7 +1291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let askModelBox = NSComboBox(frame: NSRect(x: 20, y: y, width: 370, height: 24))
         askModelBox.isEditable = true
         askModelBox.completes = true
-        setReadablePlaceholder(askModelBox, AppL10n.s("Same as above (e.g. gemini-3.8-flash)", "Yukarıdakiyle aynı (ör. gemini-3.8-flash)"))
+        setReadablePlaceholder(askModelBox, AppL10n.s("Default: gemini-4-hydrogen", "Varsayılan: gemini-4-hydrogen"))
         generalView.addSubview(askModelBox)
 
         func syncProviderModels(resetModel: Bool) {
@@ -1219,6 +1475,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 setReadablePlaceholder(apiKeyField, AppL10n.s("Saved in Keychain ✓", "Keychain'de kayıtlı ✓"))
             }
             _ = self.worker.sendSync(payload, timeoutMs: 1200)
+            self.configuredPrimaryLang = pLang.isEmpty ? "Turkish" : pLang
+            self.configuredSecondaryLang = sLang
+            if self.configuredSecondaryLang.isEmpty && self.languageLockMode == .secondary {
+                self.languageLockMode = .auto
+                UserDefaults.standard.set(LanguageLockMode.auto.rawValue, forKey: "languageLockMode")
+            }
+            self.updateLanguageLockUI()
             statusLbl.stringValue = AppL10n.s("Settings saved ✓", "Ayarlar kaydedildi ✓")
         }
         generalView.addSubview(saveBtn)
@@ -1592,7 +1855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startEventTap() {
-        let mask = (1 << CGEventType.keyDown.rawValue)
+        let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.flagsChanged.rawValue)
 
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -1614,7 +1877,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         self.eventTap = tap
-        statusItem.button?.title = ""
+        updateLanguageLockUI()
         statusItem.button?.appearsDisabled = !autoCorrectEnabled
         statusMenuItem?.title = "Status: Active (System-Wide)"
         let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
@@ -1632,6 +1895,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return Unmanaged.passUnretained(event)
         }
 
+        if type == .flagsChanged {
+            let flags = event.flags
+            let fnAndCtrl = flags.contains(.maskSecondaryFn)
+                && flags.contains(.maskControl)
+                && !flags.contains(.maskCommand)
+                && !flags.contains(.maskAlternate)
+                && !flags.contains(.maskShift)
+            if fnAndCtrl {
+                if !fnControlLatch && !isRecordingHotkey {
+                    fnControlLatch = true
+                    DispatchQueue.main.async { [weak self] in
+                        self?.cycleLanguageLock(showToast: true)
+                    }
+                }
+            } else {
+                fnControlLatch = false
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
         if type == .leftMouseDown || type == .rightMouseDown {
             wordBuffer = ""
             lastUndo = nil
@@ -1642,16 +1925,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return Unmanaged.passUnretained(event)
         }
 
-        if uncertainPanel != nil {
-            DispatchQueue.main.async { [weak self] in self?.hideUncertainPanel() }
-        }
-
         let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         if frontBundle != lastAppBundleId {
             lastAppBundleId = frontBundle
             wordBuffer = ""
             contextTokens = []
             lastUndo = nil
+            if uncertainState != nil {
+                DispatchQueue.main.async { [weak self] in self?.hideUncertainPanel() }
+            }
         }
 
         if ignoredTerminals.contains(frontBundle) || (skipBrowsers && browserBundleIds.contains(frontBundle)) {
@@ -1690,7 +1972,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) {
             wordBuffer = ""
             lastUndo = nil
+            if uncertainState != nil {
+                DispatchQueue.main.async { [weak self] in self?.hideUncertainPanel() }
+            }
             return Unmanaged.passUnretained(event)
+        }
+
+        // Left / Right Arrow keys cycle between suggestions when the horizontal bar is visible.
+        if (keyCode == 123 || keyCode == 124), uncertainState != nil {
+            let delta = (keyCode == 124) ? 1 : -1
+            DispatchQueue.main.async { [weak self] in
+                self?.moveUncertainSelection(delta: delta)
+            }
+            return nil
+        }
+
+        // Tab accepts the currently selected suggestion when the horizontal bar is visible (and passes through normally otherwise).
+        if keyCode == 48, let state = uncertainState, !state.candidates.isEmpty {
+            let idx = max(0, min(state.candidates.count - 1, state.selectedIndex))
+            let chosen = state.candidates[idx]
+            wordBuffer = ""
+            lastUndo = nil
+            uncertainState = nil
+            DispatchQueue.main.async { [weak self] in
+                self?.applyUncertainCandidate(chosen, state: state)
+            }
+            return nil
+        }
+
+        // Esc closes the horizontal bar without modifying text (and passes through normally otherwise).
+        if keyCode == 53, uncertainState != nil {
+            wordBuffer = ""
+            lastUndo = nil
+            uncertainState = nil
+            DispatchQueue.main.async { [weak self] in
+                self?.hideUncertainPanel()
+            }
+            return nil
         }
 
         // Navigation / escape keys reset buffer
@@ -1698,6 +2016,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if navKeyCodes.contains(keyCode) {
             wordBuffer = ""
             lastUndo = nil
+            if uncertainState != nil {
+                DispatchQueue.main.async { [weak self] in self?.hideUncertainPanel() }
+            }
             return Unmanaged.passUnretained(event)
         }
 
@@ -1716,6 +2037,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !wordBuffer.isEmpty {
                 wordBuffer.removeLast()
             }
+            if let state = uncertainState {
+                if state.isSelectionMode {
+                    DispatchQueue.main.async { [weak self] in self?.hideUncertainPanel() }
+                } else {
+                    let appName = frontBundle.isEmpty ? "macos" : frontBundle
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                        self?.refreshUncertainFromCaret(appName: appName)
+                    }
+                }
+            }
             return Unmanaged.passUnretained(event)
         }
 
@@ -1729,6 +2060,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let typed = String(utf16CodeUnits: chars, count: actualLen)
 
         if typed.count == 1, let ch = typed.first, boundaryChars.contains(ch) {
+            if uncertainState != nil {
+                // Continuing past the word with Space/Enter/punctuation silently dismisses the bar without touching the word.
+                wordBuffer = ""
+                lastUndo = nil
+                uncertainState = nil
+                DispatchQueue.main.async { [weak self] in self?.hideUncertainPanel() }
+                return Unmanaged.passUnretained(event)
+            }
             let isReturnKey = (ch == "\r" || ch == "\n" || keyCode == 36 || keyCode == 76)
             let isSecure = isFocusedFieldSecure()
             // Sync partial wordBuffer (e.g. after Backspace/arrow/click editing mid-word) from AX if available.
@@ -1741,21 +2080,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if resolvedWord.count >= 2 && !isSecure {
                 let currentWord = resolvedWord
                 let appName = frontBundle.isEmpty ? "macos" : frontBundle
-                let resp = worker.sendSync([
-                    "type": "checkWord",
-                    "word": currentWord,
-                    "contextTokens": contextTokens,
-                    "appName": appName
-                ], timeoutMs: 80)
+                let resp = worker.sendSync(checkWordPayload(word: currentWord, appName: appName), timeoutMs: 80)
 
                 wordBuffer = ""
+                let detectedLang = (resp?["detectedLang"] as? String) ?? ""
                 if let resp = resp,
                    let decision = resp["decision"] as? String,
                    decision == "auto_correct",
                    let replacement = resp["replacement"] as? String,
                    replacement != currentWord {
-                    pushContextToken(replacement)
                     if isReturnKey {
+                        contextTokens = []
+                        recentDetectedLangs = []
                         lastUndo = nil
                         replaceWordSmart(original: currentWord, with: replacement, allowOptionWordDelete: true)
                         let returnKeyCode: CGKeyCode = (keyCode == 76) ? 76 : 36
@@ -1765,6 +2101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                         return nil
                     }
+                    pushContextToken(replacement, detectedLang: detectedLang)
                     lastUndo = UndoRecord(
                         originalWord: currentWord,
                         correctedWord: replacement,
@@ -1784,7 +2121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         guard let w = item["word"] as? String, !w.isEmpty, w != currentWord, seen.insert(w).inserted else { return nil }
                         return w
                     }
-                    pushContextToken(currentWord)
+                    pushContextToken(currentWord, detectedLang: detectedLang)
                     lastUndo = nil
                     if !candWords.isEmpty {
                         let frontApp = NSWorkspace.shared.frontmostApplication
@@ -1793,7 +2130,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             self.showUncertainPanel(
                                 originalWord: currentWord,
                                 boundaryChar: typed,
-                                candidates: candWords,
+                                candidates: Array(candWords.prefix(3)),
+                                isSelectionMode: false,
                                 targetApp: frontApp,
                                 appName: appName,
                                 anchorRect: self.getFocusedSelectionScreenRect() ?? self.getFocusedElementFrameRect()
@@ -1801,11 +2139,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         }
                     }
                 } else {
-                    pushContextToken(currentWord)
+                    if isReturnKey {
+                        contextTokens = []
+                        recentDetectedLangs = []
+                    } else {
+                        pushContextToken(currentWord, detectedLang: detectedLang)
+                    }
                     lastUndo = nil
                 }
             } else {
                 wordBuffer = ""
+                if isReturnKey {
+                    contextTokens = []
+                    recentDetectedLangs = []
+                }
                 lastUndo = nil
             }
             return Unmanaged.passUnretained(event)
@@ -1817,18 +2164,237 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if wordBuffer.count < 48 {
                 wordBuffer += typed
             }
+            if let state = uncertainState {
+                if state.isSelectionMode {
+                    DispatchQueue.main.async { [weak self] in self?.hideUncertainPanel() }
+                } else {
+                    let appName = frontBundle.isEmpty ? "macos" : frontBundle
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+                        self?.refreshUncertainFromCaret(appName: appName)
+                    }
+                }
+            }
         } else {
             wordBuffer = ""
             lastUndo = nil
+            if uncertainState != nil {
+                DispatchQueue.main.async { [weak self] in self?.hideUncertainPanel() }
+            }
         }
 
         return Unmanaged.passUnretained(event)
     }
 
-    private func pushContextToken(_ tok: String) {
+    private func syncConfiguredLanguagesFromWorker() {
+        let cfgResp = worker.sendSync(["type": "getConfig"], timeoutMs: 800)
+        let cfg = (cfgResp?["config"] as? [String: Any]) ?? [:]
+        let p = ((cfg["primaryLanguage"] as? String) ?? "Turkish").trimmingCharacters(in: .whitespacesAndNewlines)
+        let s = ((cfg["secondaryLanguage"] as? String) ?? "English").trimmingCharacters(in: .whitespacesAndNewlines)
+        configuredPrimaryLang = p.isEmpty ? "Turkish" : p
+        configuredSecondaryLang = s
+        if configuredSecondaryLang.isEmpty && languageLockMode == .secondary {
+            languageLockMode = .auto
+        }
+    }
+
+    private func shortLangCode(_ name: String) -> String {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let map: [String: String] = [
+            "turkish": "TR", "türkçe": "TR", "tr": "TR",
+            "english": "EN", "ingilizce": "EN", "en": "EN",
+            "german": "DE", "deutsch": "DE", "almanca": "DE", "de": "DE",
+            "french": "FR", "français": "FR", "fransızca": "FR", "fr": "FR",
+            "spanish": "ES", "español": "ES", "ispanyolca": "ES", "es": "ES",
+            "italian": "IT", "italiano": "IT", "italyanca": "IT", "it": "IT",
+            "portuguese": "PT", "português": "PT", "portekizce": "PT", "pt": "PT",
+            "russian": "RU", "русский": "RU", "rusça": "RU", "ru": "RU",
+            "arabic": "AR", "arapça": "AR", "ar": "AR",
+            "japanese": "JA", "japonca": "JA", "ja": "JA",
+            "korean": "KO", "korece": "KO", "ko": "KO",
+            "chinese": "ZH", "çince": "ZH", "zh": "ZH"
+        ]
+        if let code = map[lower] { return code }
+        let prefix = String(lower.prefix(2)).uppercased()
+        return prefix.isEmpty ? "??" : prefix
+    }
+
+    private func labelForLockMode(_ mode: LanguageLockMode) -> String {
+        switch mode {
+        case .auto: return "Auto"
+        case .primary: return shortLangCode(configuredPrimaryLang)
+        case .secondary: return shortLangCode(configuredSecondaryLang)
+        }
+    }
+
+    private func checkWordPayload(word: String, appName: String) -> [String: Any] {
+        var payload: [String: Any] = [
+            "type": "checkWord",
+            "word": word,
+            "appName": appName
+        ]
+        switch languageLockMode {
+        case .auto:
+            payload["contextTokens"] = contextTokens
+        case .primary:
+            payload["primaryLang"] = configuredPrimaryLang
+            payload["secondaryLang"] = ""
+            payload["contextTokens"] = []
+        case .secondary:
+            payload["primaryLang"] = configuredSecondaryLang.isEmpty ? configuredPrimaryLang : configuredSecondaryLang
+            payload["secondaryLang"] = ""
+            payload["contextTokens"] = []
+        }
+        return payload
+    }
+
+    @objc private func selectLanguageLock(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = LanguageLockMode(rawValue: raw) else { return }
+        if mode == .secondary && configuredSecondaryLang.isEmpty { return }
+        setLanguageLockMode(mode, showToast: false)
+    }
+
+    @objc private func cycleLanguageLockAction() {
+        cycleLanguageLock(showToast: true)
+    }
+
+    private func cycleLanguageLock(showToast: Bool) {
+        let hasSecondary = !configuredSecondaryLang.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let nextMode: LanguageLockMode
+        switch languageLockMode {
+        case .auto:
+            nextMode = .primary
+        case .primary:
+            nextMode = hasSecondary ? .secondary : .auto
+        case .secondary:
+            nextMode = .auto
+        }
+        setLanguageLockMode(nextMode, showToast: showToast)
+    }
+
+    private var languageLockToastWork: DispatchWorkItem?
+    private var languageLockToastPanel: NSPanel?
+
+    private func setLanguageLockMode(_ mode: LanguageLockMode, showToast: Bool) {
+        languageLockMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "languageLockMode")
+        contextTokens = []
+        recentDetectedLangs = []
+        hideUncertainPanel()
+        updateLanguageLockUI()
+        if showToast {
+            let anchor = getFocusedSelectionScreenRect() ?? getFocusedElementFrameRect()
+            showLanguageLockPill(labelForLockMode(mode), anchorRect: anchor)
+        }
+    }
+
+    private func showLanguageLockPill(_ label: String, anchorRect: NSRect?) {
+        languageLockToastWork?.cancel()
+        languageLockToastPanel?.close()
+        languageLockToastPanel = nil
+
+        let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        let tw = ceil((label as NSString).size(withAttributes: [.font: font]).width)
+        let width = max(36, tw + 16)
+        let height: CGFloat = 22
+
+        var origin: NSPoint
+        if let r = anchorRect {
+            origin = NSPoint(x: r.minX, y: r.minY - height - 4)
+        } else {
+            let mouse = NSEvent.mouseLocation
+            origin = NSPoint(x: mouse.x + 8, y: mouse.y - height - 8)
+        }
+        let refPoint = anchorRect?.origin ?? NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(refPoint) }) ?? NSScreen.main
+        if let vf = screen?.visibleFrame {
+            origin.x = max(vf.minX + 6, min(vf.maxX - width - 6, origin.x))
+            if origin.y < vf.minY + 6, let r = anchorRect {
+                origin.y = r.maxY + 4
+            }
+            origin.y = max(vf.minY + 6, min(vf.maxY - height - 6, origin.y))
+        }
+
+        let panel = SelectionIconPanel(
+            contentRect: NSRect(x: origin.x, y: origin.y, width: width, height: height),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isReleasedWhenClosed = false
+
+        let glass = LiquidGlassContainer(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        glass.autoresizingMask = [.width, .height]
+        glass.layer?.cornerRadius = height / 2
+
+        let lbl = NSTextField(labelWithString: label)
+        lbl.font = font
+        lbl.textColor = .white
+        lbl.alignment = .center
+        lbl.frame = NSRect(x: 0, y: (height - 15) / 2, width: width, height: 15)
+        glass.addSubview(lbl)
+
+        panel.contentView = glass
+        panel.orderFrontRegardless()
+        languageLockToastPanel = panel
+
+        let work = DispatchWorkItem { [weak self, weak panel] in
+            panel?.close()
+            if self?.languageLockToastPanel === panel {
+                self?.languageLockToastPanel = nil
+            }
+        }
+        languageLockToastWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
+    }
+
+    private func updateLanguageLockUI() {
+        let activeLabel = labelForLockMode(languageLockMode)
+        let pCode = shortLangCode(configuredPrimaryLang)
+        let hasSecondary = !configuredSecondaryLang.isEmpty
+        let sCode = hasSecondary ? shortLangCode(configuredSecondaryLang) : ""
+
+        languageLockMenuItem?.title = AppL10n.s("Language Lock: \(activeLabel)", "Dil Kilidi: \(activeLabel)")
+        langModeItems[.auto]?.title = hasSecondary
+            ? "Auto (\(pCode) / \(sCode))"
+            : "Auto (\(pCode))"
+        langModeItems[.primary]?.title = AppL10n.s("\(pCode) (\(configuredPrimaryLang) Only)", "\(pCode) (Yalnızca \(configuredPrimaryLang))")
+        if let secItem = langModeItems[.secondary] {
+            secItem.isHidden = !hasSecondary
+            secItem.isEnabled = hasSecondary
+            if hasSecondary {
+                secItem.title = AppL10n.s("\(sCode) (\(configuredSecondaryLang) Only)", "\(sCode) (Yalnızca \(configuredSecondaryLang))")
+            }
+        }
+        for (mode, item) in langModeItems {
+            item.state = (mode == languageLockMode) ? .on : .off
+        }
+        if let btn = statusItem?.button {
+            btn.title = (languageLockMode == .auto) ? "" : " \(activeLabel)"
+        }
+    }
+
+    private func pushContextToken(_ tok: String, detectedLang: String = "") {
         contextTokens.append(tok)
-        if contextTokens.count > 12 {
-            contextTokens.removeFirst(contextTokens.count - 12)
+        if contextTokens.count > 3 {
+            contextTokens.removeFirst(contextTokens.count - 3)
+        }
+        if !detectedLang.isEmpty {
+            recentDetectedLangs.append(detectedLang)
+            if recentDetectedLangs.count > 3 {
+                recentDetectedLangs.removeFirst(recentDetectedLangs.count - 3)
+            }
+            let pCodeLower = shortLangCode(configuredPrimaryLang).lowercased()
+            // Shift context immediately when user writes 2 consecutive non-primary (e.g. secondary) words.
+            if recentDetectedLangs.count >= 2 && recentDetectedLangs.suffix(2).allSatisfy({ $0 != pCodeLower }) {
+                if contextTokens.count > 2 {
+                    contextTokens = Array(contextTokens.suffix(2))
+                }
+            }
         }
     }
 

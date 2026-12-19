@@ -1901,16 +1901,25 @@
     ) {
       effective = effective.slice(0, -1);
     }
-    // Handle English schwa -er ending pronounced as /ır/ in Turkish (e.g., Twitter'ın, Docker'ın, Browser'da)
+    // Handle English schwa -er / -en endings pronounced as /ı/ in Turkish (e.g., Twitter'ın, Docker'ın, Browser'da, token'lar -> tokenlar)
+    const isEnWord =
+      /[wqx]/.test(effective) ||
+      Boolean(opts.enExactMap && opts.enExactMap.has(effective)) ||
+      Boolean(opts.enLexicon && opts.enLexicon.words && opts.enLexicon.words[effective]);
     const isEnglishEr =
       effective.length >= 5 &&
       effective.endsWith("er") &&
       !/[çğıöşüâîû]/.test(effective) &&
       countVowels(effective) >= 2 &&
-      (/[wqx]/.test(effective) ||
-        Boolean(opts.enExactMap && opts.enExactMap.has(effective)) ||
-        Boolean(opts.enLexicon && opts.enLexicon.words && opts.enLexicon.words[effective]));
-    if (isEnglishEr) {
+      isEnWord;
+    const isEnglishSchwaEn =
+      effective.length >= 5 &&
+      effective.endsWith("en") &&
+      !/[çğıöşüâîû]/.test(effective) &&
+      effective[effective.length - 3] !== "e" &&
+      /[aou]/.test(effective.slice(0, -2)) &&
+      isEnWord;
+    if (isEnglishEr || isEnglishSchwaEn) {
       return "ı";
     }
     return getLastVowel(effective);

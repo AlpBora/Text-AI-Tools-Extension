@@ -505,7 +505,7 @@ export async function handleRuntimeMessage(msg, sender) {
         provider: settings.provider,
         customBaseUrl: settings.customBaseUrl,
         apiKey: settings.apiKey,
-        model: settings.askModel || settings.model
+        model: settings.askModel || AI_PROVIDERS[settings.provider]?.defaultAskModel || settings.model
       });
       return { ok: true, result };
     } catch (err) {

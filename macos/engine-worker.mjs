@@ -276,8 +276,8 @@ export async function handleRequest(req) {
     const result = SpellcheckEngine.checkWord({
       word,
       contextTokens,
-      primaryLang: req.primaryLang || config.primaryLanguage,
-      secondaryLang: req.secondaryLang || config.secondaryLanguage,
+      primaryLang: typeof req.primaryLang === "string" && req.primaryLang.trim() ? req.primaryLang : config.primaryLanguage,
+      secondaryLang: typeof req.secondaryLang === "string" ? req.secondaryLang : config.secondaryLanguage,
       lexiconsByLang,
       autoCorrectEnabled: config.autoCorrectEnabled !== false,
       userHabits,
@@ -380,7 +380,7 @@ export async function handleRequest(req) {
         provider: config.provider,
         customBaseUrl: config.customBaseUrl,
         apiKey: config.apiKey,
-        model: config.askModel || config.model,
+        model: config.askModel || AI_PROVIDERS[config.provider]?.defaultAskModel || config.model,
       });
       return { ok: true, id: req.id, result: output };
     } catch (err) {

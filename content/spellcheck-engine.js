@@ -910,7 +910,9 @@
 
       const freq = idx.freqsArr[id];
       const freqBonus = (freq / idx.maxFreq) * 0.22;
-      const score = Number(Math.max(0.05, Math.min(0.97, 0.88 - weightedDist * 0.31 + freqBonus)).toFixed(4));
+      // 1-edit + Turkish diacritic diffs (e.g. secnegi -> seçeneği) shouldn't lose to 4-edit phonetic matches.
+      const trDiacriticBoost = langId === "tr" && weightedDist >= 1.05 && weightedDist <= 1.35 ? 0.07 : 0;
+      const score = Number(Math.max(0.05, Math.min(0.97, 0.88 - weightedDist * 0.31 + freqBonus + trDiacriticBoost)).toFixed(4));
       candidates.push({
         word: applyCasing(candWord, cleanWord, langId),
         lowerWord: candWord,
@@ -1114,11 +1116,19 @@
       contextSlice.length >= 2 &&
       (guess.scores.en ?? 0) - (guess.scores.tr ?? 0) >= 1.5;
 
+    const hasStrongTrContext =
+      Array.isArray(contextSlice) &&
+      contextSlice.length >= 1 &&
+      (guess.scores.tr ?? 0) - (guess.scores.en ?? 0) >= 0.85;
+
     const COLLOQUIAL_TR_KEYS = new Set([
       "bikac", "bisi", "bise", "bisey", "birsey", "bisiler", "biseyler", "birseyler",
       "biyer", "biyerde", "biyere", "biyerden",
       "hersey", "hicbi", "hicbisi", "hicbirsey", "bitakim", "heralde", "galba",
-      "yalnis", "yanliz", "noldu", "nolur", "noluyo", "noluyor", "napiyon", "napiyosun", "napiyom",
+      "yalnis", "yanliz", "noldu", "nolur", "noluyo", "noluyor",
+      "napiyon", "napiyosun", "napiyom", "napiyor", "napiyoz",
+      "napalim", "napim", "napiyim", "napcam", "napcaz", "napcan",
+      "naptin", "napti", "naptik", "napsam", "napsak",
       "fln", "tmm", "slm", "mrb", "nbr", "tsk", "cnm", "krds", "byk", "kck",
     ]);
     const isColloquialTrKey = activeWithLexicon.includes("tr") && COLLOQUIAL_TR_KEYS.has(trFoldWord);
@@ -1170,22 +1180,28 @@
         }
         // - Or in a secondary language when Turkish is the active context/primary language and the Turkish
         //   diacritic word is higher-frequency than the secondary-language homograph (e.g. gore -> göre, boyle -> böyle, gun -> gün, once -> önce)
-        if (langId !== "tr" && preDeascTr && preDeascTr.trFreq >= 420) {
-          const secIdx = getLexiconIndex(normLexicons[langId], profile);
-          const secFreq = (secIdx && secIdx.exactMap.get(cleanWord.toLowerCase())) || 0;
-          if (guess.primary === "tr" && preDeascTr.trFreq > secFreq) {
+        //   OR when the active sentence context is strongly Turkish (e.g. "bugün restoranda menu" -> "menü").
+        if (langId !== "tr" && preDeascTr) {
+          if (hasStrongTrContext && preDeascTr.trFreq >= 100) {
             continue;
           }
-          if (cleanWord.length >= 4 && preDeascTr.trFreq >= 500 && !hasStrongEnContext) {
-            return {
-              valid: false,
-              decision: "uncertain",
-              detectedLang: langId,
-              candidates: [
-                { word: preDeascTr.dRes.candidates[0].word, score: 0.89, source: "deasciify", lang: "tr" },
-                { word: cleanWord, score: 0.88, source: "homograph", lang: langId },
-              ],
-            };
+          if (preDeascTr.trFreq >= 420) {
+            const secIdx = getLexiconIndex(normLexicons[langId], profile);
+            const secFreq = (secIdx && secIdx.exactMap.get(cleanWord.toLowerCase())) || 0;
+            if (guess.primary === "tr" && preDeascTr.trFreq > secFreq) {
+              continue;
+            }
+            if (cleanWord.length >= 4 && preDeascTr.trFreq >= 500 && !hasStrongEnContext) {
+              return {
+                valid: false,
+                decision: "uncertain",
+                detectedLang: langId,
+                candidates: [
+                  { word: preDeascTr.dRes.candidates[0].word, score: 0.89, source: "deasciify", lang: "tr" },
+                  { word: cleanWord, score: 0.88, source: "homograph", lang: langId },
+                ],
+              };
+            }
           }
         }
         return {
@@ -1255,6 +1271,71 @@
             valid: false,
             decision: "uncertain",
             detectedLang: "tr",
+            candidates: mappedCands,
+          };
+        }
+      }
+    }
+
+    // 1c. Un-apostrophized English stem + Turkish nominal suffix (e.g. tokenlarina -> tokenlarına, commitleri -> valid)
+    // Reuses morph.analyzeOrRepairForeignApostrophe directly so pronounced vowel harmony & suffix FSM stay single-source.
+    if (
+      apoIdx === -1 &&
+      !isColloquialTrKey &&
+      cleanWord.length >= 5 &&
+      activeWithLexicon.includes("tr") &&
+      normLexicons.en &&
+      morph &&
+      typeof morph.analyzeOrRepairForeignApostrophe === "function" &&
+      !isValidInSingleLexicon(cleanWord, "tr", normLexicons.tr, getProfile("tr"), morph)
+    ) {
+      const enIdx = getLexiconIndex(normLexicons.en, getProfile("en"));
+      for (let split = cleanWord.length - 2; split >= 3; split--) {
+        const rawStem = cleanWord.slice(0, split);
+        const rawSuffix = cleanWord.slice(split);
+        if (/[çğıöşüâîûÇĞİÖŞÜÂÎÛ]/.test(rawStem)) continue;
+        const stemLow = rawStem.toLowerCase();
+        if (!enIdx || !enIdx.exactMap.has(stemLow)) continue;
+        // Skip stems that already exist with higher precedence as Turkish roots when the suffix is pure Turkish typo territory.
+        const trIdxCheck = getLexiconIndex(normLexicons.tr, getProfile("tr"));
+        if (trIdxCheck && trIdxCheck.exactMap.has(stemLow) && !enIdx.exactMap.get(stemLow)) continue;
+        if (
+          deasciifier &&
+          typeof deasciifier.deasciifyWord === "function" &&
+          deasciifier.deasciifyWord(rawStem, normLexicons.tr, morph).status === "unambiguous"
+        ) {
+          continue;
+        }
+        const fRes = morph.analyzeOrRepairForeignApostrophe(rawStem, rawSuffix, {
+          enExactMap: enIdx.exactMap,
+          enLexicon: normLexicons.en,
+        });
+        if (fRes.valid) {
+          return {
+            valid: true,
+            decision: "valid",
+            detectedLang: "tr",
+            candidates: [],
+          };
+        }
+        if (fRes.candidates && fRes.candidates.length > 0 && fRes.candidates[0].pureFold) {
+          const topF = fRes.candidates[0];
+          const secondF = fRes.candidates[1] || null;
+          const mappedCands = fRes.candidates.slice(0, 5).map((c) => ({
+            word: `${rawStem}${c.suffix}`,
+            score: c.score,
+            source: "morph",
+            lang: "tr",
+          }));
+          const canAuto =
+            autoCorrectEnabled &&
+            topF.pureFold &&
+            (!secondF || topF.score - secondF.score >= 0.04);
+          return {
+            valid: false,
+            decision: canAuto ? "auto_correct" : "uncertain",
+            detectedLang: "tr",
+            ...(canAuto ? { replacement: mappedCands[0].word } : {}),
             candidates: mappedCands,
           };
         }
