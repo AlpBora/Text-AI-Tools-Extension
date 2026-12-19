@@ -514,6 +514,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var toggleItem: NSMenuItem!
     private var skipBrowsersItem: NSMenuItem?
     private var statusMenuItem: NSMenuItem!
+    private var permissionMenuItem: NSMenuItem?
     private var hotkeyMenuItem: NSMenuItem?
     private var autoUpdateItem: NSMenuItem?
     private var settingsWindow: NSWindow?
@@ -584,15 +585,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startSelectionIconMonitor()
         startEventTap()
         startAutoUpdateLoop()
-        if eventTap == nil {
-            retryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-                guard let self = self else { return }
-                if self.eventTap == nil {
-                    self.startEventTap()
-                } else {
-                    self.retryTimer?.invalidate()
-                    self.retryTimer = nil
-                }
+        updatePermissionUI()
+        if !AXIsProcessTrusted() || eventTap == nil {
+            startPermissionPollingTimer()
+        }
+    }
+
+    private func startPermissionPollingTimer() {
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            let trusted = AXIsProcessTrusted()
+            if trusted && self.eventTap == nil {
+                self.startEventTap()
+            }
+            self.updatePermissionUI()
+            if AXIsProcessTrusted() && self.eventTap != nil {
+                self.retryTimer?.invalidate()
+                self.retryTimer = nil
             }
         }
     }
@@ -1114,6 +1124,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusMenuItem = NSMenuItem(title: "Text AI Tools — Initializing…", action: nil, keyEquivalent: "")
         statusMenuItem.isEnabled = false
         menu.addItem(statusMenuItem)
+
+        let permItem = NSMenuItem(
+            title: AppL10n.s("Accessibility Permission Required — Open Settings", "Erişilebilirlik İzni Gerekli — Ayarları Aç"),
+            action: #selector(openPermissionSettings),
+            keyEquivalent: ""
+        )
+        permItem.target = self
+        permItem.isHidden = true
+        menu.addItem(permItem)
+        permissionMenuItem = permItem
+
         menu.addItem(NSMenuItem.separator())
 
         toggleItem = NSMenuItem(title: AppL10n.s("Auto-Correct Enabled", "Otomatik Düzeltme Aktif"), action: #selector(toggleAutoCorrect), keyEquivalent: "")
@@ -1824,14 +1845,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         proc.waitUntilExit()
     }
 
+    private func updatePermissionUI() {
+        let missing = !AXIsProcessTrusted() || eventTap == nil
+        if let permItem = permissionMenuItem {
+            permItem.isHidden = !missing
+            permItem.title = !AXIsProcessTrusted()
+                ? AppL10n.s("Accessibility Permission Required — Open Settings", "Erişilebilirlik İzni Gerekli — Ayarları Aç")
+                : AppL10n.s("Input Monitoring Permission Required — Open Settings", "Giriş İzleme İzni Gerekli — Ayarları Aç")
+        }
+    }
+
+    @objc private func openPermissionSettings() {
+        let urlString: String
+        if !AXIsProcessTrusted() {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
+            urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        } else {
+            if #available(macOS 10.15, *) {
+                CGRequestListenEventAccess()
+            }
+            urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        }
+        if let url = URL(string: urlString) {
+            NSWorkspace.shared.open(url)
+        }
+        startPermissionPollingTimer()
+    }
+
     private func requestAccessibilityIfNeeded() {
         if !AXIsProcessTrusted() {
             let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
-        }
-        if #available(macOS 10.15, *) {
-            if !CGPreflightListenEventAccess() {
-                CGRequestListenEventAccess()
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        } else if #available(macOS 10.15, *), !CGPreflightListenEventAccess() {
+            CGRequestListenEventAccess()
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+                NSWorkspace.shared.open(url)
             }
         }
     }
@@ -1880,6 +1932,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateLanguageLockUI()
         statusItem.button?.appearsDisabled = !autoCorrectEnabled
         statusMenuItem?.title = "Status: Active (System-Wide)"
+        updatePermissionUI()
         let runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         CFRunLoopAddSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)

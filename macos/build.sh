@@ -3,8 +3,54 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+OUT_DIR="/Applications"
+LANG_MODE=""
+API_KEY=""
+POSITIONAL_SET=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lang)
+      if [ $# -lt 2 ]; then
+        echo "Error: --lang requires a value (auto|tr|en)" >&2
+        exit 1
+      fi
+      LANG_MODE="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+      case "$LANG_MODE" in
+        auto|tr|en) ;;
+        *)
+          echo "Error: invalid --lang '$2' (expected auto, tr, or en)" >&2
+          exit 1
+          ;;
+      esac
+      shift 2
+      ;;
+    --api-key)
+      if [ $# -lt 2 ]; then
+        echo "Error: --api-key requires a value" >&2
+        exit 1
+      fi
+      API_KEY="$2"
+      shift 2
+      ;;
+    --*)
+      echo "Error: unknown option '$1'" >&2
+      exit 1
+      ;;
+    *)
+      if [ "$POSITIONAL_SET" -eq 0 ]; then
+        OUT_DIR="$1"
+        POSITIONAL_SET=1
+      else
+        echo "Error: unexpected positional argument '$1'" >&2
+        exit 1
+      fi
+      shift
+      ;;
+  esac
+done
+
 APP_NAME="TextAIToolsMac"
-OUT_DIR="${1:-/Applications}"
 APP_BUNDLE="$OUT_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
@@ -104,5 +150,22 @@ if security find-identity -v -p codesigning 2>/dev/null | grep -q "$SIGN_IDENTIT
 else
   codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
+if [ -n "$LANG_MODE" ]; then
+  defaults write com.alpbora.TextAIToolsMac languageLockMode -string "$LANG_MODE"
+  echo "Configured languageLockMode=$LANG_MODE"
+fi
+
+if [ -n "$API_KEY" ]; then
+  security add-generic-password -U -a "$USER" -s "TextAITools-Gemini-API-Key" -w "$API_KEY" >/dev/null
+  echo "Stored API key in macOS Keychain (TextAITools-Gemini-API-Key)"
+fi
+
 echo "Built: $APP_BUNDLE"
-echo "To launch: open \"$APP_BUNDLE\""
+if [ "${TAIT_NO_LAUNCH:-0}" != "1" ]; then
+  pkill -x "$APP_NAME" 2>/dev/null || true
+  sleep 0.4
+  open "$APP_BUNDLE"
+  echo "Launched: $APP_BUNDLE"
+else
+  echo "To launch: open \"$APP_BUNDLE\""
+fi
